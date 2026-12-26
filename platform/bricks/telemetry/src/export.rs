@@ -6,7 +6,6 @@ use opentelemetry_otlp::{
     MetricExporter, Protocol, RetryPolicy, SpanExporter, WithExportConfig, WithHttpConfig,
 };
 use opentelemetry_sdk::{
-    Resource,
     metrics::{PeriodicReader, SdkMeterProvider, Temporality},
     trace::{BatchConfigBuilder, BatchSpanProcessor, Sampler, SdkTracerProvider, SpanLimits},
 };
@@ -27,7 +26,7 @@ use tokio::{
 };
 use x509_parser::parse_x509_certificate;
 
-use crate::{Providers, TELEMETRY_TARGET, Telemetry};
+use crate::{Providers, TELEMETRY_TARGET, Telemetry, service_resource};
 
 #[derive(Debug)]
 pub enum ExportError {
@@ -74,7 +73,7 @@ impl Telemetry {
         .build()
         .map_err(|_| ExportError::Initialization)?;
 
-        let resource = Resource::builder_empty().with_service_name(service).build();
+        let resource = service_resource(service);
         let batch = BatchConfigBuilder::default()
             .with_max_queue_size(256)
             .with_max_export_batch_size(64)

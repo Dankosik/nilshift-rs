@@ -4,6 +4,8 @@ The process calls `install()` once and keeps the returned `Diagnostics` until th
 
 One dedicated thread writes JSON lines to stderr. Producers never wait for the sink. The queue holds 256 lines of up to 4 KiB each. Larger events and arrivals at a full queue are dropped whole. Keep stderr drained to retain diagnostics, including startup and shutdown events. A write failure never changes the HTTP response or process outcome.
 
+The JSON formatter submits each complete event, including its newline, in a single buffer. `LineWriter` applies the byte limit and queue admission to that buffer. Recheck this assumption when changing formatters.
+
 After emitting the final event, the runner calls `Diagnostics::shutdown` with the absolute cleanup deadline. The global subscriber holds a weak reference to the sender so the worker can drain the queue and exit once `Diagnostics` and all active writers release their strong references.
 
 The cleanup budget starts when the runtime's server block returns, including when setup inside that block fails before serving begins. Without a shutdown signal, the runner has up to `cleanup_ms`. After a signal, cleanup ends at the earlier of that deadline and `withdraw_ms + drain_ms + cleanup_ms` from the signal. Time spent beyond the drain deadline reduces the remaining cleanup time.

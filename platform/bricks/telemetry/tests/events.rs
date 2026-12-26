@@ -13,6 +13,7 @@ use axum::{
 };
 use opentelemetry::{Context, baggage::BaggageExt, trace::TraceContextExt};
 use serde_json::Value;
+use telemetry::StopOutcome;
 use tower::ServiceExt;
 
 #[derive(Clone, Default)]
@@ -51,23 +52,41 @@ fn lifecycle_reports_only_selected_process_facts() {
     tracing::error!(target: "dependency", %cause);
     telemetry::startup_failed("example", "invalid_config", Some("server.port"));
     telemetry::started("example", 8080);
-    telemetry::stopped("example", "drained", None);
     let listener_error = io::Error::new(io::ErrorKind::PermissionDenied, "private-listener");
-    telemetry::stopped("example", "accept_failed", Some(listener_error.kind()));
+    telemetry::stopped("example", StopOutcome::AcceptFailed(listener_error.kind()));
     let events = log.events();
-    assert_eq!(events.len(), 4);
+    assert_eq!(events.len(), 3);
     assert!(events.iter().all(|e| e["fields"]["service"] == "example"));
     assert_eq!(events[0]["level"], "ERROR");
     assert_eq!(events[0]["fields"]["class"], "invalid_config");
     assert_eq!(events[0]["fields"]["field"], "server.port");
     assert_eq!(events[1]["fields"]["port"], 8080);
-    assert_eq!(events[2]["fields"]["outcome"], "drained");
-    assert!(events[2]["fields"].get("io_error_kind").is_none());
-    assert_eq!(events[3]["level"], "INFO");
-    assert_eq!(events[3]["fields"]["event"], "stopped");
-    assert_eq!(events[3]["fields"]["outcome"], "accept_failed");
-    assert_eq!(events[3]["fields"]["io_error_kind"], "PermissionDenied");
+    assert_eq!(events[2]["level"], "INFO");
+    assert_eq!(events[2]["fields"]["event"], "stopped");
+    assert_eq!(events[2]["fields"]["outcome"], "accept_failed");
+    assert_eq!(events[2]["fields"]["io_error_kind"], "PermissionDenied");
     assert!(!format!("{events:?}").contains("private-"));
+}
+
+#[test]
+fn stops_without_listener_errors_omit_the_io_category() {
+    for (outcome, label) in [
+        (StopOutcome::Drained, "drained"),
+        (StopOutcome::DrainTimeout, "drain_timeout"),
+        (StopOutcome::InvalidServer, "invalid_server"),
+    ] {
+        let log = Log::default();
+        let _capture = log.capture();
+        telemetry::stopped("example", outcome);
+        let events = log.events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["level"], "INFO");
+        let fields = &events[0]["fields"];
+        assert_eq!(fields["service"], "example");
+        assert_eq!(fields["event"], "stopped");
+        assert_eq!(fields["outcome"], label);
+        assert!(fields.get("io_error_kind").is_none());
+    }
 }
 
 const PARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";

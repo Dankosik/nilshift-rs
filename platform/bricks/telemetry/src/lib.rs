@@ -47,7 +47,20 @@ pub fn panicked(service: &'static str) {
     error!(target: TELEMETRY_TARGET, service, event = "panic");
 }
 
-pub fn stopped(service: &'static str, outcome: &'static str, io_error_kind: Option<ErrorKind>) {
+pub enum StopOutcome {
+    Drained,
+    DrainTimeout,
+    AcceptFailed(ErrorKind),
+    InvalidServer,
+}
+
+pub fn stopped(service: &'static str, outcome: StopOutcome) {
+    let (outcome, io_error_kind) = match outcome {
+        StopOutcome::Drained => ("drained", None),
+        StopOutcome::DrainTimeout => ("drain_timeout", None),
+        StopOutcome::AcceptFailed(kind) => ("accept_failed", Some(kind)),
+        StopOutcome::InvalidServer => ("invalid_server", None),
+    };
     info!(
         target: TELEMETRY_TARGET,
         service,
@@ -74,7 +87,7 @@ enum Providers {
 impl Telemetry {
     pub fn local(service: &'static str) -> Self {
         let traces = SdkTracerProvider::builder()
-            .with_resource(Resource::builder_empty().with_service_name(service).build())
+            .with_resource(service_resource(service))
             .with_sampler(Sampler::AlwaysOff)
             .build();
         Self {
@@ -82,4 +95,8 @@ impl Telemetry {
             providers: Providers::Local(traces),
         }
     }
+}
+
+fn service_resource(service: &'static str) -> Resource {
+    Resource::builder_empty().with_service_name(service).build()
 }

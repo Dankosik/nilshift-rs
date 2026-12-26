@@ -9,6 +9,7 @@ use std::{
 
 use axum::Router;
 use serde::de::DeserializeOwned;
+use telemetry::StopOutcome;
 use tokio::{
     net::TcpListener,
     runtime::{Handle, Runtime},
@@ -63,16 +64,16 @@ fn process<P>(
     };
     let exit = match outcome {
         Outcome::Stopped(Ok(())) => {
-            telemetry::stopped(service, "drained", None);
+            telemetry::stopped(service, StopOutcome::Drained);
             ExitCode::SUCCESS
         }
         Outcome::Stopped(Err(error)) => {
-            let (outcome, io_error_kind) = match error {
-                ServerError::DrainTimeout => ("drain_timeout", None),
-                ServerError::Listener(kind) => ("accept_failed", Some(kind)),
-                ServerError::NonLoopback => ("invalid_server", None),
+            let outcome = match error {
+                ServerError::DrainTimeout => StopOutcome::DrainTimeout,
+                ServerError::Listener(kind) => StopOutcome::AcceptFailed(kind),
+                ServerError::NonLoopback => StopOutcome::InvalidServer,
             };
-            telemetry::stopped(service, outcome, io_error_kind);
+            telemetry::stopped(service, outcome);
             ExitCode::FAILURE
         }
         Outcome::StartupFailed(StartupFailure { class, field }) => {

@@ -20,8 +20,12 @@ PROBE_PORT="$(docker port "$db" 5432/tcp | cut -d: -f2)"
 sql() {
     docker exec -i "$db" psql -X -qAt -U postgres -d phase_zero -v ON_ERROR_STOP=1 "$@"
 }
+ready_deadline=$((SECONDS + 40))
 until docker exec "$db" pg_isready -q -h 127.0.0.1 -U postgres -d phase_zero; do
-    if ((SECONDS > 40)); then exit 1; fi
+    if ((SECONDS >= ready_deadline)); then
+        echo "Test PostgreSQL did not become ready in 40 seconds" >&2
+        exit 1
+    fi
     sleep 0.2
 done
 sql <<SQL

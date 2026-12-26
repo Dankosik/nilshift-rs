@@ -4,7 +4,9 @@ The process calls `install()` once and keeps the returned `Diagnostics` until th
 
 One dedicated thread writes JSON lines to stderr. Producers never wait for the sink. The queue holds 256 lines of up to 4 KiB each. Larger events and arrivals at a full queue are dropped whole. Keep stderr drained to retain diagnostics, including startup and shutdown events. A write failure never changes the HTTP response or process outcome.
 
-After emitting the final event, the runner calls `Diagnostics::shutdown` with the absolute cleanup deadline. It reserves the last 10% of available cleanup time, up to 20 ms, for local logs. Failures before runtime cleanup begins allow up to 100 ms for diagnostics. A blocked write can outlive that wait. Process exit ends the worker and any remaining lines can be lost.
+After emitting the final event, the runner calls `Diagnostics::shutdown` with the absolute cleanup deadline. The global subscriber holds a weak reference to the sender so the worker can drain the queue and exit once `Diagnostics` and all active writers release their strong references.
+
+The runner reserves the last 10% of available cleanup time, up to 20 ms, for local logs. Failures before runtime cleanup begins allow up to 100 ms for diagnostics. A blocked write can outlive that wait. Process exit ends the worker and any remaining lines can be lost.
 
 Use fixed service names, outcome codes and route templates. Before configuration loads, `startup_failed` accepts a stable failure class and an optional known field name. Never pass an input value, path, parser message or panic payload. The subscriber accepts only the `telemetry` and `service` targets. Service authors own every field and message they emit, including fields on nested spans. Use native events such as `tracing::info!(target: "service", outcome = "accepted")`. The formatter does no content scrubbing.
 

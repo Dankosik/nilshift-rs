@@ -17,6 +17,10 @@ Send exactly one `Content-Type` of `application/json` with an optional UTF-8 cha
 - Once a finite response is ready, the connection owns its write deadline through flush. The application slot can serve another request. A stalled transfer ends by closing the socket. Streaming and work that must outlive a disconnected caller need separate lifetime rules.
 - After flush, idle time runs until the next socket read delivers bytes. That read starts one header deadline. Additional fragments never extend it. Hyper can already hold a partial pipelined header from the previous read in its private buffer. In that case the idle budget still bounds the wait for more bytes, followed by at most one header budget. A complete buffered request can proceed immediately.
 
+Tokio polls the handler before its timeout timer. A handler can finish in a poll that runs past the deadline, so the gate accepts a normal reply only if the clock is still strictly before the deadline. A caught panic takes precedence and yields 500.
+
+When a phase change and the old timer are both ready, the deadline watcher processes the change first. When the current phase expires, the watcher takes priority over polling the connection again.
+
 ## Shutdown
 
 `Server::serve` takes a bound listener and a future yielding the signal's Tokio instant. Resolving it closes admission, including on existing connections. During withdrawal, GET /livez remains available and GET /readyz returns 503. At the end of withdrawal the server drops the listener, cancels incomplete TLS handshakes and requests graceful HTTP shutdown. All connections share one drain deadline measured from the signal plus withdrawal and drain. On `DrainTimeout` the process must report failure. Dropping the connection tasks requests cancellation and cannot interrupt arbitrary synchronous work.

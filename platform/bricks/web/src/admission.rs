@@ -77,8 +77,14 @@ async fn run_request(
     match timeout_at(deadline, work).await {
         Ok(Err(_)) => Problem::Internal.into_response(),
         Ok(Ok(reply)) if Instant::now() < deadline => reply,
-        _ if body_ended.load(Ordering::Relaxed) => Problem::Unavailable.into_response(),
-        _ => Problem::RequestTimeout.into_response(),
+        Ok(Ok(_)) | Err(_) => {
+            let problem = if body_ended.load(Ordering::Relaxed) {
+                Problem::Unavailable
+            } else {
+                Problem::RequestTimeout
+            };
+            problem.into_response()
+        }
     }
 }
 

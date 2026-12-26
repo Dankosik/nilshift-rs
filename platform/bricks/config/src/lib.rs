@@ -38,6 +38,10 @@ pub struct Server {
     pub idle_timeout: Duration,
 }
 
+impl Server {
+    pub const LISTEN_FIELD: &str = "server.listen";
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "mode", rename_all = "lowercase", deny_unknown_fields)]
 pub enum Transport {
@@ -48,6 +52,11 @@ pub enum Transport {
         #[serde(rename = "handshake_timeout_ms", deserialize_with = "millis")]
         handshake_timeout: Duration,
     },
+}
+
+impl Transport {
+    pub const CERTIFICATE_FILE_FIELD: &str = "transport.certificate_file";
+    pub const PRIVATE_KEY_FILE_FIELD: &str = "transport.private_key_file";
 }
 
 #[derive(Deserialize)]
@@ -68,6 +77,11 @@ pub struct Otlp {
     pub ca_file: PathBuf,
     #[serde(rename = "export_timeout_ms", deserialize_with = "millis")]
     pub export_timeout: Duration,
+}
+
+impl Otlp {
+    pub const ENDPOINT_FIELD: &str = "telemetry.otlp.endpoint";
+    pub const CA_FILE_FIELD: &str = "telemetry.otlp.ca_file";
 }
 
 #[derive(Debug)]
@@ -191,30 +205,35 @@ impl Shutdown {
 impl<P> Config<P> {
     fn validate(&self) -> Result<(), Error> {
         let listen = self.server.listen;
-        if !listen.ip().is_loopback()
-            && (listen.port() == 0 || matches!(self.transport, Transport::Loopback {}))
-        {
-            return Err(Error::invalid("server.listen"));
+        let is_loopback = listen.ip().is_loopback();
+        if !is_loopback && listen.port() == 0 {
+            return Err(Error::invalid(Server::LISTEN_FIELD));
         }
-        if let Transport::Tls {
-            certificate_file,
-            private_key_file,
-            ..
-        } = &self.transport
-        {
-            if certificate_file.as_os_str().is_empty() {
-                return Err(Error::invalid("transport.certificate_file"));
+        match &self.transport {
+            Transport::Loopback {} => {
+                if !is_loopback {
+                    return Err(Error::invalid(Server::LISTEN_FIELD));
+                }
             }
-            if private_key_file.as_os_str().is_empty() {
-                return Err(Error::invalid("transport.private_key_file"));
+            Transport::Tls {
+                certificate_file,
+                private_key_file,
+                ..
+            } => {
+                if certificate_file.as_os_str().is_empty() {
+                    return Err(Error::invalid(Transport::CERTIFICATE_FILE_FIELD));
+                }
+                if private_key_file.as_os_str().is_empty() {
+                    return Err(Error::invalid(Transport::PRIVATE_KEY_FILE_FIELD));
+                }
             }
         }
         if let Some(otlp) = &self.otlp {
             if otlp.endpoint.trim().is_empty() {
-                return Err(Error::invalid("telemetry.otlp.endpoint"));
+                return Err(Error::invalid(Otlp::ENDPOINT_FIELD));
             }
             if otlp.ca_file.as_os_str().is_empty() {
-                return Err(Error::invalid("telemetry.otlp.ca_file"));
+                return Err(Error::invalid(Otlp::CA_FILE_FIELD));
             }
         }
         let shutdown = &self.shutdown;

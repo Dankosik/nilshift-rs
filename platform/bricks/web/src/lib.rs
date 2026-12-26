@@ -18,6 +18,8 @@ mod server;
 pub use admission::was_admission_rejected;
 pub use server::{InvalidLimits, Limits, Server, ServerError, Transport};
 
+const NO_STORE: (header::HeaderName, &str) = (header::CACHE_CONTROL, "no-store");
+
 #[derive(Clone, Copy)]
 pub struct BodyLimit(pub usize);
 
@@ -66,10 +68,7 @@ impl IntoResponse for Problem {
         });
         (
             status,
-            [
-                (header::CONTENT_TYPE, "application/problem+json"),
-                (header::CACHE_CONTROL, "no-store"),
-            ],
+            [(header::CONTENT_TYPE, "application/problem+json"), NO_STORE],
             body.to_string(),
         )
             .into_response()
@@ -81,14 +80,7 @@ impl<T: Serialize> IntoResponse for Json<T> {
         let Ok(body) = serde_json::to_vec(&self.0) else {
             return Problem::Internal.into_response();
         };
-        (
-            [
-                (header::CONTENT_TYPE, "application/json"),
-                (header::CACHE_CONTROL, "no-store"),
-            ],
-            body,
-        )
-            .into_response()
+        ([(header::CONTENT_TYPE, "application/json"), NO_STORE], body).into_response()
     }
 }
 
@@ -97,7 +89,7 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for Json<T> {
 
     async fn from_request(request: Request, _: &S) -> Result<Self, Problem> {
         let headers = request.headers();
-        if !is_json(headers) {
+        if !has_supported_json_headers(headers) {
             return Err(Problem::UnsupportedMediaType);
         }
         let &BodyLimit(limit) = request.extensions().get().ok_or(Problem::Internal)?;
@@ -129,7 +121,7 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for Json<T> {
     }
 }
 
-fn is_json(headers: &HeaderMap) -> bool {
+fn has_supported_json_headers(headers: &HeaderMap) -> bool {
     let mut types = headers.get_all(header::CONTENT_TYPE).iter();
     let Some(value) = types.next() else {
         return false;

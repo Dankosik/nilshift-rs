@@ -127,16 +127,19 @@ impl Server {
             limits,
             slots,
         } = self;
-        if matches!(transport, Transport::Loopback)
-            && !listener
-                .local_addr()
-                .map_err(|error| ServerError::Accept(error.kind()))?
-                .ip()
-                .is_loopback()
-        {
-            return Err(ServerError::NonLoopback);
+        match &transport {
+            Transport::Loopback => {
+                let address = listener
+                    .local_addr()
+                    .map_err(|error| ServerError::Accept(error.kind()))?;
+                if !address.ip().is_loopback() {
+                    return Err(ServerError::NonLoopback);
+                }
+            }
+            #[cfg(feature = "tls")]
+            Transport::Tls { .. } => {}
         }
-        let (drain, draining) = watch::channel(());
+        let (drain_tx, drain_rx) = watch::channel(());
         let mut connections = JoinSet::new();
         let mut withdraw = pin!(async {
             let signal = shutdown.await;
@@ -153,7 +156,7 @@ impl Server {
                 socket = listener.accept(), if connections.len() < limits.max_connections => {
                     match socket {
                         Ok((socket, _)) => {
-                            connections.spawn(connection(socket, app.clone(), transport.clone(), limits, draining.clone()));
+                            connections.spawn(connection(socket, app.clone(), transport.clone(), limits, drain_rx.clone()));
                         }
                         Err(error) if matches!(error.kind(), io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset | io::ErrorKind::Interrupted) => continue,
                         Err(error) => {
@@ -165,7 +168,7 @@ impl Server {
             }
         };
         drop(listener);
-        drop(drain);
+        drop(drain_tx);
         timeout_at(drain_start + limits.drain, async {
             while connections.join_next().await.is_some() {}
         })
@@ -180,23 +183,23 @@ async fn connection(
     app: Router,
     transport: Transport,
     limits: Limits,
-    draining: watch::Receiver<()>,
+    drain_rx: watch::Receiver<()>,
 ) {
     match transport {
-        Transport::Loopback => http1::serve(socket, app, limits, draining).await,
+        Transport::Loopback => http1::serve(socket, app, limits, drain_rx).await,
         #[cfg(feature = "tls")]
         Transport::Tls {
             config,
             handshake_timeout,
         } => {
-            let mut draining = draining;
+            let mut drain_rx = drain_rx;
             let acceptor = tokio_rustls::TlsAcceptor::from(config);
             let handshake = tokio::time::timeout(handshake_timeout, acceptor.accept(socket));
             tokio::select! {
-                _ = draining.changed() => {}
+                _ = drain_rx.changed() => {}
                 result = handshake => {
                     if let Ok(Ok(stream)) = result {
-                        http1::serve(stream, app, limits, draining).await;
+                        http1::serve(stream, app, limits, drain_rx).await;
                     }
                 }
             }

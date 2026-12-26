@@ -1,11 +1,6 @@
 use std::time::Duration;
 
-use axum::http::{StatusCode, header};
-use opentelemetry::{
-    Context, KeyValue,
-    metrics::{Counter, Histogram, MeterProvider},
-    trace::{Status, TraceContextExt},
-};
+use axum::http::header;
 use opentelemetry_http::{Bytes, HttpClient, HttpError, Request, Response};
 use opentelemetry_otlp::{
     MetricExporter, Protocol, RetryPolicy, SpanExporter, WithExportConfig, WithHttpConfig,
@@ -32,7 +27,7 @@ use tokio::{
 };
 use x509_parser::parse_x509_certificate;
 
-use crate::Telemetry;
+use crate::{TELEMETRY_TARGET, Telemetry};
 
 #[derive(Debug)]
 pub enum ExportError {
@@ -54,14 +49,14 @@ impl Telemetry {
             runtime: runtime.clone(),
             client: Client::builder()
                 .https_only(true)
-                .tls_backend_preconfigured(trust(ca)?)
+                .tls_backend_preconfigured(collector_tls_config(ca)?)
                 .redirect(redirect::Policy::none())
                 .no_proxy()
                 .timeout(timeout)
                 .build()
                 .map_err(|_| ExportError::Client)?,
         };
-        let spans = configure_http_exporter(
+        let span_exporter = configure_http_exporter(
             SpanExporter::builder().with_http(),
             format!("{origin}/v1/traces"),
             client.clone(),
@@ -69,7 +64,7 @@ impl Telemetry {
         )
         .build()
         .map_err(|_| ExportError::Client)?;
-        let measurements = configure_http_exporter(
+        let metric_exporter = configure_http_exporter(
             MetricExporter::builder().with_http(),
             format!("{origin}/v1/metrics"),
             client,
@@ -89,9 +84,9 @@ impl Telemetry {
             .with_resource(resource.clone())
             .with_sampler(Sampler::AlwaysOn)
             .with_span_limits(SpanLimits::default())
-            .with_span_processor(BatchSpanProcessor::new(spans, batch))
+            .with_span_processor(BatchSpanProcessor::new(span_exporter, batch))
             .build();
-        let reader = PeriodicReader::builder(measurements)
+        let reader = PeriodicReader::builder(metric_exporter)
             .with_interval(Duration::from_secs(10))
             .build();
         let metrics = SdkMeterProvider::builder()
@@ -106,20 +101,33 @@ impl Telemetry {
     }
 
     pub async fn shutdown(self, deadline: Instant) {
-        let Some(metrics) = self.metrics else { return };
-        let traces = spawn_blocking(move || {
-            self.traces
-                .shutdown_with_timeout(deadline.saturating_duration_since(Instant::now()))
-        });
-        let metrics = spawn_blocking(move || metrics.shutdown());
-        let reason = match timeout_at(deadline, async { tokio::join!(traces, metrics) }).await {
-            Ok((Ok(Ok(())), Ok(Ok(())))) => return,
-            Ok((Ok(Ok(())), _)) => "metrics_failed",
-            Ok((_, Ok(Ok(())))) => "traces_failed",
-            Ok((_, _)) => "both_failed",
-            Err(_) => "deadline",
+        let Self {
+            service,
+            traces,
+            metrics: Some(metrics),
+        } = self
+        else {
+            return;
         };
-        tracing::warn!(target: "telemetry", service = self.service, event = "export_shutdown_incomplete", reason);
+        let traces_shutdown = spawn_blocking(move || {
+            traces.shutdown_with_timeout(deadline.saturating_duration_since(Instant::now()))
+        });
+        let metrics_shutdown = spawn_blocking(move || metrics.shutdown());
+        let shutdown = async { tokio::join!(traces_shutdown, metrics_shutdown) };
+        let reason = match timeout_at(deadline, shutdown).await {
+            Err(_) => "deadline",
+            Ok((ref traces, ref metrics)) => {
+                let traces_ok = matches!(traces, Ok(Ok(())));
+                let metrics_ok = matches!(metrics, Ok(Ok(())));
+                match (traces_ok, metrics_ok) {
+                    (true, true) => return,
+                    (true, false) => "metrics_failed",
+                    (false, true) => "traces_failed",
+                    (false, false) => "both_failed",
+                }
+            }
+        };
+        tracing::warn!(target: TELEMETRY_TARGET, service, event = "export_shutdown_incomplete", reason);
     }
 }
 
@@ -155,7 +163,7 @@ fn collector_origin(endpoint: &str) -> Result<String, ExportError> {
     Ok(url.origin().ascii_serialization())
 }
 
-fn trust(ca: &[u8]) -> Result<ClientConfig, ExportError> {
+fn collector_tls_config(ca: &[u8]) -> Result<ClientConfig, ExportError> {
     let mut roots = RootCertStore::empty();
     for section in <(SectionKind, Vec<u8>)>::pem_slice_iter(ca) {
         let Ok((SectionKind::Certificate, der)) = section else {
@@ -207,55 +215,5 @@ impl HttpClient for Collector {
         self.runtime
             .spawn(async move { client.send_bytes(request).await })
             .await?
-    }
-}
-
-#[derive(Clone)]
-pub(super) struct HttpResponseTelemetry {
-    duration: Histogram<f64>,
-    failures: Counter<u64>,
-}
-
-impl HttpResponseTelemetry {
-    pub(super) fn new(provider: &SdkMeterProvider) -> Self {
-        let meter = provider.meter("telemetry");
-        Self {
-            duration: meter
-                .f64_histogram("http.server.request.duration")
-                .with_unit("s")
-                .with_boundaries(vec![
-                    0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0,
-                ])
-                .build(),
-            failures: meter.u64_counter("http.server.request.failures").build(),
-        }
-    }
-
-    pub(super) fn record_response(
-        &self,
-        method: &str,
-        route: Option<&str>,
-        status: StatusCode,
-        outcome: &'static str,
-        elapsed: Duration,
-    ) {
-        let mut attributes = vec![
-            KeyValue::new("http.request.method", method.to_owned()),
-            KeyValue::new("http.response.status_code", i64::from(status.as_u16())),
-            KeyValue::new("outcome", outcome),
-        ];
-        if let Some(route) = route {
-            attributes.push(KeyValue::new("http.route", route.to_owned()));
-        }
-        self.duration.record(elapsed.as_secs_f64(), &attributes);
-        if status.is_client_error() || status.is_server_error() {
-            self.failures.add(1, &attributes);
-        }
-        let context = Context::current();
-        let span = context.span();
-        span.set_attributes(attributes);
-        if status.is_server_error() {
-            span.set_status(Status::error(status.as_str().to_owned()));
-        }
     }
 }

@@ -20,7 +20,7 @@ pub(super) async fn serve(
     stream: impl AsyncRead + AsyncWrite + Unpin,
     app: Router,
     limits: Limits,
-    mut draining: watch::Receiver<()>,
+    mut drain_rx: watch::Receiver<()>,
 ) {
     let (phase, phases) = watch::channel(Phase::Headers(Instant::now() + limits.header_timeout));
     let stream = PhaseTrackingStream {
@@ -42,7 +42,7 @@ pub(super) async fn serve(
     let serve = async {
         tokio::select! {
             _ = &mut connection => return,
-            _ = draining.changed() => connection.as_mut().graceful_shutdown(),
+            _ = drain_rx.changed() => connection.as_mut().graceful_shutdown(),
         }
         let _ = connection.await;
     };

@@ -28,7 +28,10 @@ pub fn run_with_product<P: DeserializeOwned>(
     process(service, config::load_with_product, router)
 }
 
-struct StartupFailure(&'static str, &'static str);
+struct StartupFailure {
+    class: &'static str,
+    field: &'static str,
+}
 
 struct RuntimeExit {
     outcome: Outcome,
@@ -67,7 +70,7 @@ fn process<P>(
             telemetry::stopped(service, outcome);
             ExitCode::FAILURE
         }
-        Outcome::StartupFailed(StartupFailure(class, field)) => {
+        Outcome::StartupFailed(StartupFailure { class, field }) => {
             telemetry::startup_failed(service, class, Some(field));
             ExitCode::FAILURE
         }
@@ -89,45 +92,71 @@ fn run_server<P>(
     load: fn(&Path) -> Result<config::Config<P>, config::Error>,
     router: impl FnOnce(P) -> Router,
 ) -> Result<RuntimeExit, StartupFailure> {
-    let path = config_path(env::args_os().skip(1))
-        .ok_or(StartupFailure("invalid_arguments", "--config"))?;
-    let settings = load(&path).map_err(|error| StartupFailure(error.class, error.field))?;
-    let transport = transport(settings.transport)?;
+    let path = config_path(env::args_os().skip(1)).ok_or(StartupFailure {
+        class: "invalid_arguments",
+        field: "--config",
+    })?;
     let config::Config {
         server,
+        transport: profile,
         shutdown,
+        otlp,
         product,
-        ..
-    } = settings;
+    } = load(&path).map_err(|config::Error { class, field }| StartupFailure { class, field })?;
+    let transport = transport(profile)?;
+    let config::Server {
+        listen,
+        max_connections,
+        max_in_flight,
+        max_body_bytes,
+        header_timeout,
+        request_timeout,
+        write_timeout,
+        idle_timeout,
+    } = server;
     let limits = Limits {
-        max_connections: server.max_connections.get(),
-        max_in_flight: server.max_in_flight.get(),
-        max_body_bytes: server.max_body_bytes.get(),
-        header_timeout: server.header_timeout,
-        request_timeout: server.request_timeout,
-        write_timeout: server.write_timeout,
-        idle_timeout: server.idle_timeout,
+        max_connections: max_connections.get(),
+        max_in_flight: max_in_flight.get(),
+        max_body_bytes: max_body_bytes.get(),
+        header_timeout,
+        request_timeout,
+        write_timeout,
+        idle_timeout,
         withdraw: shutdown.withdraw,
         drain: shutdown.drain,
     };
-    let runtime = Runtime::new().map_err(|_| StartupFailure("init_failed", "runtime"))?;
-    let telemetry = configure_telemetry(service, settings.otlp, &runtime)?;
+    let runtime = Runtime::new().map_err(|_| StartupFailure {
+        class: "init_failed",
+        field: "runtime",
+    })?;
+    let telemetry = configure_telemetry(service, otlp, &runtime)?;
     let mut signal_cleanup_cap = None;
     let outcome = runtime.block_on(async {
         let server_app = Server::new(router(product), transport, limits, |app| {
             telemetry.observe(app, web::was_admission_rejected)
         })
-        .map_err(|_| StartupFailure("invalid_config", "server"))?;
-        let mut term = signal(SignalKind::terminate())
-            .map_err(|_| StartupFailure("init_failed", "SIGTERM"))?;
-        let mut interrupt =
-            signal(SignalKind::interrupt()).map_err(|_| StartupFailure("init_failed", "SIGINT"))?;
-        let listener = TcpListener::bind(server.listen)
+        .map_err(|_| StartupFailure {
+            class: "invalid_config",
+            field: "server",
+        })?;
+        let mut term = signal(SignalKind::terminate()).map_err(|_| StartupFailure {
+            class: "init_failed",
+            field: "SIGTERM",
+        })?;
+        let mut interrupt = signal(SignalKind::interrupt()).map_err(|_| StartupFailure {
+            class: "init_failed",
+            field: "SIGINT",
+        })?;
+        let listener = TcpListener::bind(listen)
             .await
-            .map_err(|_| StartupFailure("bind_failed", "server.listen"))?;
-        let address = listener
-            .local_addr()
-            .map_err(|_| StartupFailure("address_failed", "server.listen"))?;
+            .map_err(|_| StartupFailure {
+                class: "bind_failed",
+                field: config::Server::LISTEN_FIELD,
+            })?;
+        let address = listener.local_addr().map_err(|_| StartupFailure {
+            class: "address_failed",
+            field: config::Server::LISTEN_FIELD,
+        })?;
         telemetry::started(service, address.port());
         let stop = async {
             tokio::select! {
@@ -163,12 +192,17 @@ fn configure_telemetry(
     match profile {
         None => Ok(telemetry::Telemetry::local(service)),
         #[cfg(not(feature = "otlp"))]
-        Some(_) => Err(StartupFailure("unsupported_feature", "telemetry.otlp")),
+        Some(_) => Err(StartupFailure {
+            class: "unsupported_feature",
+            field: "telemetry.otlp",
+        }),
         #[cfg(feature = "otlp")]
         Some(otlp) => {
             use telemetry::ExportError;
-            let ca = config::read_file(&otlp.ca_file, 64 * 1024)
-                .map_err(|e| StartupFailure(e.class, "telemetry.otlp.ca_file"))?;
+            let ca = config::read_file(&otlp.ca_file, 64 * 1024).map_err(|e| StartupFailure {
+                class: e.class,
+                field: config::Otlp::CA_FILE_FIELD,
+            })?;
             telemetry::Telemetry::otlp(
                 service,
                 &otlp.endpoint,
@@ -177,11 +211,18 @@ fn configure_telemetry(
                 _runtime.handle(),
             )
             .map_err(|error| match error {
-                ExportError::Endpoint => {
-                    StartupFailure("invalid_config", "telemetry.otlp.endpoint")
-                }
-                ExportError::Trust => StartupFailure("invalid_trust", "telemetry.otlp.ca_file"),
-                ExportError::Client => StartupFailure("init_failed", "telemetry.otlp"),
+                ExportError::Endpoint => StartupFailure {
+                    class: "invalid_config",
+                    field: config::Otlp::ENDPOINT_FIELD,
+                },
+                ExportError::Trust => StartupFailure {
+                    class: "invalid_trust",
+                    field: config::Otlp::CA_FILE_FIELD,
+                },
+                ExportError::Client => StartupFailure {
+                    class: "init_failed",
+                    field: "telemetry.otlp",
+                },
             })
         }
     }
@@ -191,9 +232,10 @@ fn transport(profile: config::Transport) -> Result<Transport, StartupFailure> {
     match profile {
         config::Transport::Loopback {} => Ok(Transport::Loopback),
         #[cfg(not(feature = "tls"))]
-        config::Transport::Tls { .. } => {
-            Err(StartupFailure("unsupported_feature", "transport.mode"))
-        }
+        config::Transport::Tls { .. } => Err(StartupFailure {
+            class: "unsupported_feature",
+            field: "transport.mode",
+        }),
         #[cfg(feature = "tls")]
         config::Transport::Tls {
             certificate_file,
@@ -201,12 +243,24 @@ fn transport(profile: config::Transport) -> Result<Transport, StartupFailure> {
             handshake_timeout,
         } => {
             const MAX_IDENTITY_PEM_BYTES: usize = 64 * 1024;
-            let chain = config::read_file(&certificate_file, MAX_IDENTITY_PEM_BYTES)
-                .map_err(|e| StartupFailure(e.class, "transport.certificate_file"))?;
-            let key = config::read_file(&private_key_file, MAX_IDENTITY_PEM_BYTES)
-                .map_err(|e| StartupFailure(e.class, "transport.private_key_file"))?;
-            let config = tls::server_config(&chain, &key)
-                .map_err(|_| StartupFailure("invalid_identity", "transport"))?;
+            let chain =
+                config::read_file(&certificate_file, MAX_IDENTITY_PEM_BYTES).map_err(|e| {
+                    StartupFailure {
+                        class: e.class,
+                        field: config::Transport::CERTIFICATE_FILE_FIELD,
+                    }
+                })?;
+            let key =
+                config::read_file(&private_key_file, MAX_IDENTITY_PEM_BYTES).map_err(|e| {
+                    StartupFailure {
+                        class: e.class,
+                        field: config::Transport::PRIVATE_KEY_FILE_FIELD,
+                    }
+                })?;
+            let config = tls::server_config(&chain, &key).map_err(|_| StartupFailure {
+                class: "invalid_identity",
+                field: "transport",
+            })?;
             Ok(Transport::Tls {
                 config: config.into(),
                 handshake_timeout,

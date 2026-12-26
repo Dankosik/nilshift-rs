@@ -61,25 +61,23 @@ impl Telemetry {
                 .build()
                 .map_err(|_| ExportError::Client)?,
         };
-        let spans = SpanExporter::builder()
-            .with_http()
-            .with_protocol(Protocol::HttpJson)
-            .with_endpoint(format!("{origin}/v1/traces"))
-            .with_http_client(client.clone())
-            .with_timeout(timeout)
-            .with_retry_policy(RetryPolicy::disabled())
-            .build()
-            .map_err(|_| ExportError::Client)?;
-        let measurements = MetricExporter::builder()
-            .with_http()
-            .with_protocol(Protocol::HttpJson)
-            .with_endpoint(format!("{origin}/v1/metrics"))
-            .with_http_client(client)
-            .with_timeout(timeout)
-            .with_retry_policy(RetryPolicy::disabled())
-            .with_temporality(Temporality::Cumulative)
-            .build()
-            .map_err(|_| ExportError::Client)?;
+        let spans = configure_http_exporter(
+            SpanExporter::builder().with_http(),
+            format!("{origin}/v1/traces"),
+            client.clone(),
+            timeout,
+        )
+        .build()
+        .map_err(|_| ExportError::Client)?;
+        let measurements = configure_http_exporter(
+            MetricExporter::builder().with_http(),
+            format!("{origin}/v1/metrics"),
+            client,
+            timeout,
+        )
+        .with_temporality(Temporality::Cumulative)
+        .build()
+        .map_err(|_| ExportError::Client)?;
 
         let resource = Resource::builder_empty().with_service_name(service).build();
         let batch = BatchConfigBuilder::default()
@@ -114,13 +112,29 @@ impl Telemetry {
                 .shutdown_with_timeout(deadline.saturating_duration_since(Instant::now()))
         });
         let metrics = spawn_blocking(move || metrics.shutdown());
-        match timeout_at(deadline, async { tokio::join!(traces, metrics) }).await {
-            Ok((Ok(Ok(())), Ok(Ok(())))) => {}
-            _ => {
-                tracing::warn!(target: "telemetry", service = self.service, event = "export_shutdown_incomplete")
-            }
-        }
+        let reason = match timeout_at(deadline, async { tokio::join!(traces, metrics) }).await {
+            Ok((Ok(Ok(())), Ok(Ok(())))) => return,
+            Ok((Ok(Ok(())), _)) => "metrics_failed",
+            Ok((_, Ok(Ok(())))) => "traces_failed",
+            Ok((_, _)) => "both_failed",
+            Err(_) => "deadline",
+        };
+        tracing::warn!(target: "telemetry", service = self.service, event = "export_shutdown_incomplete", reason);
     }
+}
+
+fn configure_http_exporter<B: WithExportConfig + WithHttpConfig>(
+    builder: B,
+    endpoint: String,
+    client: Collector,
+    timeout: Duration,
+) -> B {
+    builder
+        .with_protocol(Protocol::HttpJson)
+        .with_endpoint(endpoint)
+        .with_http_client(client)
+        .with_timeout(timeout)
+        .with_retry_policy(RetryPolicy::disabled())
 }
 
 fn collector_origin(endpoint: &str) -> Result<String, ExportError> {
@@ -197,12 +211,12 @@ impl HttpClient for Collector {
 }
 
 #[derive(Clone)]
-pub(super) struct HttpMetrics {
+pub(super) struct HttpResponseTelemetry {
     duration: Histogram<f64>,
     failures: Counter<u64>,
 }
 
-impl HttpMetrics {
+impl HttpResponseTelemetry {
     pub(super) fn new(provider: &SdkMeterProvider) -> Self {
         let meter = provider.meter("telemetry");
         Self {
@@ -217,13 +231,13 @@ impl HttpMetrics {
         }
     }
 
-    pub(super) fn record(
+    pub(super) fn record_response(
         &self,
         method: &str,
         route: Option<&str>,
         status: StatusCode,
         outcome: &'static str,
-        seconds: f64,
+        elapsed: Duration,
     ) {
         let mut attributes = vec![
             KeyValue::new("http.request.method", method.to_owned()),
@@ -233,7 +247,7 @@ impl HttpMetrics {
         if let Some(route) = route {
             attributes.push(KeyValue::new("http.route", route.to_owned()));
         }
-        self.duration.record(seconds, &attributes);
+        self.duration.record(elapsed.as_secs_f64(), &attributes);
         if status.is_client_error() || status.is_server_error() {
             self.failures.add(1, &attributes);
         }

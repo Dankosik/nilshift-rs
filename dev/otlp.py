@@ -275,7 +275,9 @@ export_timeout_ms = {timeout}
         self.assertEqual(duration["unit"], "s")
         points = duration["histogram"]["dataPoints"]
         self.assertEqual(len(points), 3)
-        self.assertIn(expected, [attributes(p) for p in points])
+        (success_point,) = [p for p in points if attributes(p) == expected]
+        self.assertEqual(int(success_point["count"]), 1)
+        self.assertAlmostEqual(success_point["sum"] * 1000, self.logs[1]["fields"]["duration_ms"])
         errors = metrics["http.server.request.failures"]["sum"]["dataPoints"]
         self.assertCountEqual(
             [attributes(p)["http.response.status_code"] for p in errors], ["400", "404"]
@@ -314,7 +316,8 @@ export_timeout_ms = {timeout}
         (point,) = errors
         self.assertEqual(attributes(point)["outcome"], "admission_rejected")
         self.assertEqual(attributes(point)["http.response.status_code"], "503")
-        self.assertIn(attributes(point), [attributes(s) for s in spans])
+        (refusal,) = [span for span in spans if attributes(span) == attributes(point)]
+        self.assertEqual(refusal["status"]["code"], 2)
 
     def test_startup_failures(self):
         (self.folder / "bad.pem").write_text("private-ca")
@@ -350,6 +353,15 @@ export_timeout_ms = {timeout}
         self.assertEqual(set(self.server.connections), {b"\x16"})
         self.assertEqual(self.server.received, [])
 
+    def assert_shutdown_warning(self, reason):
+        warnings = [
+            event for event in self.logs
+            if event["fields"].get("event") == "export_shutdown_incomplete"
+        ]
+        self.assertEqual(len(warnings), 1)
+        self.assertEqual(warnings[0]["level"], "WARN")
+        self.assertEqual(warnings[0]["fields"]["reason"], reason)
+
     def test_outage_after_success(self):
         with self.service() as port:
             self.healthy(port)
@@ -357,7 +369,7 @@ export_timeout_ms = {timeout}
             self.server.shutdown()
             self.server.server_close()
             self.healthy(port)
-        self.assertIn("export_shutdown_incomplete", str(self.logs))
+        self.assert_shutdown_warning("metrics_failed")
 
     def test_saturated_queue(self):
         self.server.release.clear()
@@ -394,7 +406,7 @@ export_timeout_ms = {timeout}
             self.assertEqual(self.server.arrivals.get(timeout=4), "/v1/traces")
             self.healthy(port)
         self.assertEqual({p for p, _, _ in self.server.received}, {"/v1/traces", "/v1/metrics"})
-        self.assertIn("export_shutdown_incomplete", str(self.logs))
+        self.assert_shutdown_warning("deadline")
         self.assertLess(self.elapsed, 1.5 + 0.25)
         print(f"blocked export stopped in {self.elapsed:.3f}s (1.5s budget, 250ms tolerance)")
 

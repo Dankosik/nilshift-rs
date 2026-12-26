@@ -177,6 +177,17 @@ fn load_config<P>(
     Ok(config)
 }
 
+impl Shutdown {
+    pub fn total_budget(&self) -> Duration {
+        let Self {
+            withdraw,
+            drain,
+            cleanup,
+        } = *self;
+        withdraw + drain + cleanup
+    }
+}
+
 impl<P> Config<P> {
     fn validate(&self) -> Result<(), Error> {
         let listen = self.server.listen;
@@ -210,7 +221,7 @@ impl<P> Config<P> {
         if shutdown.drain < self.server.request_timeout + self.server.write_timeout {
             return Err(Error::invalid("shutdown.drain_ms"));
         }
-        let total = shutdown.withdraw + shutdown.drain + shutdown.cleanup;
+        let total = shutdown.total_budget();
         if total.as_millis() > u128::from(u64::MAX) || Instant::now().checked_add(total).is_none() {
             return Err(Error::invalid("shutdown"));
         }

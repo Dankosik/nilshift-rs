@@ -470,7 +470,9 @@ class ProcessTests(unittest.TestCase):
         reply = client.getresponse()
         self.assertEqual(reply.status, 200)
         self.assertEqual(reply.read(), b"")
-        self.finish(self.terminate(), markers=b"entered\nworked\n")
+        events = self.finish(self.terminate(), markers=b"entered\nworked\n")
+        refusals = [e["fields"]["outcome"] for e in events if e["fields"].get("status") == 503]
+        self.assertEqual(refusals, ["admission_rejected", "admission_rejected"])
 
     def test_interrupted_upload_releases_slot_and_saturation_precedes_decoding(self) -> None:
         self.start(self.standalone)
@@ -498,7 +500,9 @@ class ProcessTests(unittest.TestCase):
         self.problem(client.getresponse(), 503, "unavailable")
         self.assertIs(client.sock, sock)
         self.assertEqual(sock.recv(1), b"")
-        self.finish(start)
+        events = self.finish(start)
+        refusals = [e["fields"]["outcome"] for e in events if e["fields"].get("status") == 503]
+        self.assertEqual(refusals, ["admission_rejected", "admission_rejected"])
 
     def test_sigint_withdraws_readiness_and_drains(self) -> None:
         self.start(self.standalone)
@@ -537,7 +541,9 @@ class ProcessTests(unittest.TestCase):
         client.request("POST", "/pending")
         self.problem(client.getresponse(), 503, "unavailable")
         self.probe(client, "/readyz")
-        self.finish(self.terminate())
+        events = self.finish(self.terminate())
+        timeouts = [e["fields"]["outcome"] for e in events if e["fields"].get("status") == 503]
+        self.assertEqual(timeouts, ["responded"])
 
     def test_slow_reader_loses_socket_and_next_connection_is_served(self) -> None:
         self.start(self.fixture, connections=1)

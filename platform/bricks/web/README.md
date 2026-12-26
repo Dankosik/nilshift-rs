@@ -1,6 +1,14 @@
 # Serving finite HTTP/1.1 requests
 
-The HTTP assembly supplies validated limits, a transport and a ready Axum router to `Server::new` before binding. The web brick installs the JSON limit, fallbacks and one admission gate. The observer wraps that gate, so it can distinguish `AdmissionRejected` responses from a handler's own 503. Product handlers own DTOs, domain rules and error codes. Use `Problem::Custom` for the shared problem format or return an ordinary Axum response.
+The HTTP assembly supplies limits, a transport and a ready Axum router to `Server::new` before binding. The constructor returns `InvalidLimits` if validation fails. A running server reports `ServerError` through `serve`.
+
+The web brick installs the JSON limit, fallbacks and one admission gate. The observer wraps that gate and calls `web::was_admission_rejected` to distinguish a capacity or withdrawal refusal from a handler's own 503 or a request timeout. Product handlers own DTOs, domain rules and error codes. Use `Problem::Custom` for the shared problem format or return an ordinary Axum response.
+
+## JSON requests and responses
+
+On input, `web::Json<T>` requires one JSON object within the byte limit, even for `Json<Value>`. Serde can decode a positional array into a named struct. Checking for an opening brace before deserialization keeps arrays outside the request contract. On output, `Json<T>` accepts any serializable value.
+
+Send exactly one `Content-Type` of `application/json` with an optional UTF-8 charset and omit `Content-Encoding`. The extractor rejects unsupported headers with 415 before reading the body. It trims spaces and tabs around the first semicolon because the MIME parser rejects a space before that delimiter or a tab after it.
 
 ## Which deadline applies
 

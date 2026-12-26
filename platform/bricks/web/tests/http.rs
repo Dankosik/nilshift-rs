@@ -12,7 +12,7 @@ use tokio::{
     sync::{Notify, oneshot},
     time::{Instant, timeout},
 };
-use web::{Json, Limits, Problem, Server, ServerError, Transport};
+use web::{InvalidLimits, Json, Limits, Problem, Server, ServerError, Transport};
 
 const WAIT: Duration = Duration::from_secs(5);
 
@@ -38,7 +38,8 @@ async fn run(
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (stop, shutdown) = oneshot::channel();
-    let server = Server::new(app, Transport::Loopback, limits, std::convert::identity)?
+    let server = Server::new(app, Transport::Loopback, limits, std::convert::identity)
+        .expect("valid HTTP fixture limits")
         .serve(listener, async { shutdown.await.unwrap() });
     timeout(WAIT, async { tokio::join!(server, client(addr, stop)).0 })
         .await
@@ -175,7 +176,7 @@ async fn impossible_limits_and_plaintext_outside_loopback_are_rejected() {
                 invalid,
                 std::convert::identity
             ),
-            Err(ServerError::InvalidLimits)
+            Err(InvalidLimits)
         ));
     }
     let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();

@@ -12,11 +12,11 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::json;
 
 mod admission;
+mod http1;
 mod server;
-mod transfer;
 
-pub use admission::AdmissionRejected;
-pub use server::{Limits, Server, ServerError, Transport};
+pub use admission::was_admission_rejected;
+pub use server::{InvalidLimits, Limits, Server, ServerError, Transport};
 
 #[derive(Clone, Copy)]
 pub struct BodyLimit(pub usize);

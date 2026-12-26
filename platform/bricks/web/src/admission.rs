@@ -25,14 +25,18 @@ use tokio::{
 use crate::{BodyLimit, Limits, Problem};
 
 #[derive(Clone, Copy)]
-pub struct AdmissionRejected;
+struct AdmissionRejected;
+
+pub fn was_admission_rejected(response: &Response) -> bool {
+    response.extensions().get::<AdmissionRejected>().is_some()
+}
 
 pub(crate) async fn admit(
     State((slots, limits)): State<(Arc<Semaphore>, Limits)>,
     request: Request,
     next: Next,
 ) -> Response {
-    let complete = Arc::new(AtomicBool::new(request.body().is_end_stream()));
+    let body_ended = Arc::new(AtomicBool::new(request.body().is_end_stream()));
     let mut response = match request.uri().path() {
         "/livez" | "/readyz" if request.method() != Method::GET => {
             ([(header::ALLOW, "GET")], Problem::MethodNotAllowed).into_response()
@@ -42,33 +46,40 @@ pub(crate) async fn admit(
         "/readyz" => rejected(),
         _ => match slots.try_acquire() {
             Err(_) => rejected(),
-            Ok(_permit) => {
-                let deadline = Instant::now() + limits.request_timeout;
-                let mut request = request.map(|body| {
-                    Body::new(Upload {
-                        body,
-                        complete: complete.clone(),
-                    })
-                });
-                request
-                    .extensions_mut()
-                    .insert(BodyLimit(limits.max_body_bytes));
-                let work = AssertUnwindSafe(next.run(request)).catch_unwind();
-                match timeout_at(deadline, work).await {
-                    Ok(Err(_)) => Problem::Internal.into_response(),
-                    Ok(Ok(reply)) if Instant::now() < deadline => reply,
-                    _ if complete.load(Ordering::Relaxed) => Problem::Unavailable.into_response(),
-                    _ => Problem::RequestTimeout.into_response(),
-                }
-            }
+            Ok(_permit) => run_request(request, next, limits, &body_ended).await,
         },
     };
-    if !complete.load(Ordering::Relaxed) {
+    if !body_ended.load(Ordering::Relaxed) {
         response
             .headers_mut()
             .insert(header::CONNECTION, HeaderValue::from_static("close"));
     }
     response
+}
+
+async fn run_request(
+    request: Request,
+    next: Next,
+    limits: Limits,
+    body_ended: &Arc<AtomicBool>,
+) -> Response {
+    let deadline = Instant::now() + limits.request_timeout;
+    let mut request = request.map(|body| {
+        Body::new(Upload {
+            body,
+            body_ended: body_ended.clone(),
+        })
+    });
+    request
+        .extensions_mut()
+        .insert(BodyLimit(limits.max_body_bytes));
+    let work = AssertUnwindSafe(next.run(request)).catch_unwind();
+    match timeout_at(deadline, work).await {
+        Ok(Err(_)) => Problem::Internal.into_response(),
+        Ok(Ok(reply)) if Instant::now() < deadline => reply,
+        _ if body_ended.load(Ordering::Relaxed) => Problem::Unavailable.into_response(),
+        _ => Problem::RequestTimeout.into_response(),
+    }
 }
 
 fn rejected() -> Response {
@@ -79,7 +90,7 @@ fn rejected() -> Response {
 
 struct Upload {
     body: Body,
-    complete: Arc<AtomicBool>,
+    body_ended: Arc<AtomicBool>,
 }
 
 impl HttpBody for Upload {
@@ -92,7 +103,7 @@ impl HttpBody for Upload {
     ) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
         let frame = Pin::new(&mut self.body).poll_frame(cx);
         if matches!(frame, Poll::Ready(None)) || self.body.is_end_stream() {
-            self.complete.store(true, Ordering::Relaxed);
+            self.body_ended.store(true, Ordering::Relaxed);
         }
         frame
     }

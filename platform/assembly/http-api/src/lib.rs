@@ -30,6 +30,16 @@ pub fn run_with_product<P: DeserializeOwned>(
 
 struct StartupFailure(&'static str, &'static str);
 
+struct RuntimeExit {
+    outcome: Outcome,
+    diagnostics_deadline: Instant,
+}
+
+enum Outcome {
+    StartupFailed(StartupFailure),
+    Stopped(Result<(), ServerError>),
+}
+
 fn process<P>(
     service: &'static str,
     load: fn(&Path) -> Result<config::Config<P>, config::Error>,
@@ -39,27 +49,30 @@ fn process<P>(
     let Ok(diagnostics) = telemetry::install() else {
         return ExitCode::FAILURE;
     };
-    let mut cleanup_deadline = None;
-    let exit = match start(service, load, router, &mut cleanup_deadline) {
-        Ok(Ok(())) => {
+    let (outcome, diagnostics_deadline) = match run_server(service, load, router) {
+        Ok(exit) => (exit.outcome, Some(exit.diagnostics_deadline)),
+        Err(error) => (Outcome::StartupFailed(error), None),
+    };
+    let exit = match outcome {
+        Outcome::Stopped(Ok(())) => {
             telemetry::stopped(service, "drained");
             ExitCode::SUCCESS
         }
-        Ok(Err(error)) => {
+        Outcome::Stopped(Err(error)) => {
             let outcome = match error {
                 ServerError::DrainTimeout => "drain_timeout",
                 ServerError::Accept(_) => "accept_failed",
-                ServerError::InvalidLimits | ServerError::NonLoopback => "invalid_server",
+                ServerError::NonLoopback => "invalid_server",
             };
             telemetry::stopped(service, outcome);
             ExitCode::FAILURE
         }
-        Err(StartupFailure(class, field)) => {
+        Outcome::StartupFailed(StartupFailure(class, field)) => {
             telemetry::startup_failed(service, class, Some(field));
             ExitCode::FAILURE
         }
     };
-    let end = cleanup_deadline.unwrap_or_else(|| Instant::now() + Duration::from_millis(100));
+    let end = diagnostics_deadline.unwrap_or_else(|| Instant::now() + Duration::from_millis(100));
     diagnostics.shutdown(end.into_std());
     exit
 }
@@ -71,12 +84,11 @@ fn config_path(mut args: impl Iterator<Item = OsString>) -> Option<PathBuf> {
         .then(|| path.into())
 }
 
-fn start<P>(
+fn run_server<P>(
     service: &'static str,
     load: fn(&Path) -> Result<config::Config<P>, config::Error>,
     router: impl FnOnce(P) -> Router,
-    cleanup_deadline: &mut Option<Instant>,
-) -> Result<Result<(), ServerError>, StartupFailure> {
+) -> Result<RuntimeExit, StartupFailure> {
     let path = config_path(env::args_os().skip(1))
         .ok_or(StartupFailure("invalid_arguments", "--config"))?;
     let settings = load(&path).map_err(|error| StartupFailure(error.class, error.field))?;
@@ -99,39 +111,11 @@ fn start<P>(
         drain: shutdown.drain,
     };
     let runtime = Runtime::new().map_err(|_| StartupFailure("init_failed", "runtime"))?;
-    let telemetry = match settings.otlp {
-        None => telemetry::Telemetry::local(service),
-        #[cfg(not(feature = "otlp"))]
-        Some(_) => return Err(StartupFailure("unsupported_feature", "telemetry.otlp")),
-        #[cfg(feature = "otlp")]
-        Some(otlp) => {
-            use telemetry::ExportError;
-            let ca = config::read_file(&otlp.ca_file, 64 * 1024)
-                .map_err(|e| StartupFailure(e.class, "telemetry.otlp.ca_file"))?;
-            telemetry::Telemetry::otlp(
-                service,
-                &otlp.endpoint,
-                &ca,
-                otlp.export_timeout,
-                runtime.handle(),
-            )
-            .map_err(|error| match error {
-                ExportError::Endpoint => {
-                    StartupFailure("invalid_config", "telemetry.otlp.endpoint")
-                }
-                ExportError::Trust => StartupFailure("invalid_trust", "telemetry.otlp.ca_file"),
-                ExportError::Client => StartupFailure("init_failed", "telemetry.otlp"),
-            })?
-        }
-    };
+    let telemetry = configure_telemetry(service, settings.otlp, &runtime)?;
+    let mut signal_cleanup_cap = None;
     let outcome = runtime.block_on(async {
         let server_app = Server::new(router(product), transport, limits, |app| {
-            telemetry.observe(app, |response| {
-                response
-                    .extensions()
-                    .get::<web::AdmissionRejected>()
-                    .is_some()
-            })
+            telemetry.observe(app, web::was_admission_rejected)
         })
         .map_err(|_| StartupFailure("invalid_config", "server"))?;
         let mut term = signal(SignalKind::terminate())
@@ -151,21 +135,56 @@ fn start<P>(
                 _ = interrupt.recv() => {}
             }
             let now = Instant::now();
-            *cleanup_deadline = Some(now + shutdown.withdraw + shutdown.drain + shutdown.cleanup);
+            signal_cleanup_cap = Some(now + shutdown.total_budget());
             now
         };
-        Ok(server_app.serve(listener, stop).await)
+        Ok(Outcome::Stopped(server_app.serve(listener, stop).await))
     });
     let now = Instant::now();
     let cleanup = now + shutdown.cleanup;
-    let end = cleanup_deadline.map_or(cleanup, |end| end.min(cleanup));
-    *cleanup_deadline = Some(end);
-    let log_reserve = (end.saturating_duration_since(now) / 10).min(Duration::from_millis(20));
-    let runtime_end = end - log_reserve;
+    let diagnostics_deadline = signal_cleanup_cap.map_or(cleanup, |cap| cap.min(cleanup));
+    let log_reserve =
+        (diagnostics_deadline.saturating_duration_since(now) / 10).min(Duration::from_millis(20));
+    let runtime_end = diagnostics_deadline - log_reserve;
     #[cfg(feature = "otlp")]
     runtime.block_on(telemetry.shutdown(runtime_end));
     runtime.shutdown_timeout(runtime_end.saturating_duration_since(Instant::now()));
-    outcome
+    Ok(RuntimeExit {
+        outcome: outcome.unwrap_or_else(Outcome::StartupFailed),
+        diagnostics_deadline,
+    })
+}
+
+fn configure_telemetry(
+    service: &'static str,
+    profile: Option<config::Otlp>,
+    _runtime: &Runtime,
+) -> Result<telemetry::Telemetry, StartupFailure> {
+    match profile {
+        None => Ok(telemetry::Telemetry::local(service)),
+        #[cfg(not(feature = "otlp"))]
+        Some(_) => Err(StartupFailure("unsupported_feature", "telemetry.otlp")),
+        #[cfg(feature = "otlp")]
+        Some(otlp) => {
+            use telemetry::ExportError;
+            let ca = config::read_file(&otlp.ca_file, 64 * 1024)
+                .map_err(|e| StartupFailure(e.class, "telemetry.otlp.ca_file"))?;
+            telemetry::Telemetry::otlp(
+                service,
+                &otlp.endpoint,
+                &ca,
+                otlp.export_timeout,
+                _runtime.handle(),
+            )
+            .map_err(|error| match error {
+                ExportError::Endpoint => {
+                    StartupFailure("invalid_config", "telemetry.otlp.endpoint")
+                }
+                ExportError::Trust => StartupFailure("invalid_trust", "telemetry.otlp.ca_file"),
+                ExportError::Client => StartupFailure("init_failed", "telemetry.otlp"),
+            })
+        }
+    }
 }
 
 fn transport(profile: config::Transport) -> Result<Transport, StartupFailure> {
@@ -181,9 +200,10 @@ fn transport(profile: config::Transport) -> Result<Transport, StartupFailure> {
             private_key_file,
             handshake_timeout,
         } => {
-            let chain = config::read_file(&certificate_file, 64 * 1024)
+            const MAX_IDENTITY_PEM_BYTES: usize = 64 * 1024;
+            let chain = config::read_file(&certificate_file, MAX_IDENTITY_PEM_BYTES)
                 .map_err(|e| StartupFailure(e.class, "transport.certificate_file"))?;
-            let key = config::read_file(&private_key_file, 64 * 1024)
+            let key = config::read_file(&private_key_file, MAX_IDENTITY_PEM_BYTES)
                 .map_err(|e| StartupFailure(e.class, "transport.private_key_file"))?;
             let config = tls::server_config(&chain, &key)
                 .map_err(|_| StartupFailure("invalid_identity", "transport"))?;

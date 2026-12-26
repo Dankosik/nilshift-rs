@@ -1,32 +1,73 @@
 use std::{
     io,
-    pin::Pin,
+    pin::{Pin, pin},
     task::{Context, Poll},
 };
 
+use axum::Router;
+use hyper::{server::conn::http1::Builder, service::service_fn};
+use hyper_util::rt::TokioIo;
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     sync::watch,
     time::{Instant, sleep_until},
 };
+use tower::ServiceExt;
 
 use crate::Limits;
 
+pub(super) async fn serve(
+    stream: impl AsyncRead + AsyncWrite + Unpin,
+    app: Router,
+    limits: Limits,
+    mut draining: watch::Receiver<()>,
+) {
+    let (phase, phases) = watch::channel(Phase::Headers(Instant::now() + limits.header_timeout));
+    let stream = PhaseTrackingStream {
+        stream,
+        phase: &phase,
+        limits,
+    };
+    let service = service_fn(|request| async {
+        phase.send_replace(Phase::Processing);
+        let response = app.clone().oneshot(request).await;
+        phase.send_replace(Phase::Writing(Instant::now() + limits.write_timeout));
+        response
+    });
+    let connection = Builder::new()
+        .header_read_timeout(None)
+        .max_header_size(32 * 1024)
+        .serve_connection(TokioIo::new(stream), service);
+    let mut connection = pin!(connection);
+    let serve = async {
+        tokio::select! {
+            _ = &mut connection => return,
+            _ = draining.changed() => connection.as_mut().graceful_shutdown(),
+        }
+        let _ = connection.await;
+    };
+    tokio::select! {
+        biased;
+        _ = watch_phase_deadlines(phases) => {}
+        _ = serve => {}
+    }
+}
+
 #[derive(Clone, Copy)]
-pub(super) enum Phase {
+enum Phase {
     Headers(Instant),
     Processing,
     Writing(Instant),
     Idle(Instant),
 }
 
-pub(super) struct Transfer<'a, T> {
-    pub stream: T,
-    pub phase: &'a watch::Sender<Phase>,
-    pub limits: Limits,
+struct PhaseTrackingStream<'a, T> {
+    stream: T,
+    phase: &'a watch::Sender<Phase>,
+    limits: Limits,
 }
 
-pub(super) async fn expired(mut phases: watch::Receiver<Phase>) {
+async fn watch_phase_deadlines(mut phases: watch::Receiver<Phase>) {
     loop {
         let phase = *phases.borrow_and_update();
         let changed = match phase {
@@ -45,7 +86,7 @@ pub(super) async fn expired(mut phases: watch::Receiver<Phase>) {
     }
 }
 
-impl<T: AsyncRead + Unpin> AsyncRead for Transfer<'_, T> {
+impl<T: AsyncRead + Unpin> AsyncRead for PhaseTrackingStream<'_, T> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -61,7 +102,7 @@ impl<T: AsyncRead + Unpin> AsyncRead for Transfer<'_, T> {
     }
 }
 
-impl<T: AsyncWrite + Unpin> AsyncWrite for Transfer<'_, T> {
+impl<T: AsyncWrite + Unpin> AsyncWrite for PhaseTrackingStream<'_, T> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,

@@ -24,6 +24,8 @@ In another terminal, try a [public calculation](examples/standalone/contracts/op
 curl -i -H 'Content-Type: application/json' -d '{"value":5}' http://127.0.0.1:8082/v1/double
 ```
 
+The [integer decoder](examples/standalone/src/lib.rs) accepts `-0` and rejects decimal and exponent forms such as `-0.0` and `-0e0`. The usual serde_json number path treats `-0` as a float. Decoding through `i128` selects its integer scanner, then `i32::try_from` enforces the range in the contract.
+
 ## Verify the checkout
 
 Run `just verify` for the full sequence used by the [pull request workflow](.github/workflows/verify.yml). Start with `just check` for a Docker-free edit cycle. Use Bash, just, jq, ShellCheck, Python 3.10+ with TLS 1.3, OpenSSL 3+, Make and CMake for AWS-LC, and the native linker, nm and strings. Cargo needs registry access for the first fetch. Only the last three commands below require a local Docker daemon with BuildKit and access to image and package registries.

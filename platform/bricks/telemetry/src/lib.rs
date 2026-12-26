@@ -45,19 +45,19 @@ pub fn subscriber(
 }
 
 pub fn startup_failed(service: &'static str, class: &'static str, field: Option<&'static str>) {
-    error!(service, class, field, event = "startup_failed");
+    error!(target: "telemetry", service, class, field, event = "startup_failed");
 }
 
 pub fn started(service: &'static str, port: u16) {
-    info!(service, port, event = "started");
+    info!(target: "telemetry", service, port, event = "started");
 }
 
 pub fn panicked(service: &'static str) {
-    error!(service, event = "panic");
+    error!(target: "telemetry", service, event = "panic");
 }
 
 pub fn stopped(service: &'static str, outcome: &'static str) {
-    info!(service, outcome, event = "stopped");
+    info!(target: "telemetry", service, outcome, event = "stopped");
 }
 
 pub struct Telemetry {
@@ -81,24 +81,28 @@ impl Telemetry {
         }
     }
 
-    pub fn observe(&self, app: Router, rejected: fn(&Response) -> bool) -> Router {
+    pub fn observe(&self, app: Router, is_admission_rejected: fn(&Response) -> bool) -> Router {
         let service = self.service;
         let tracer = self.traces.tracer("telemetry");
         #[cfg(feature = "otlp")]
-        let metrics = self.metrics.as_ref().map(export::HttpMetrics::new);
+        let response_telemetry = self
+            .metrics
+            .as_ref()
+            .map(export::HttpResponseTelemetry::new);
 
         app.layer(middleware::from_fn(move |request: Request, next: Next| {
             let start = Instant::now();
             let route = request.extensions().get::<MatchedPath>().cloned();
             let method = request.method().clone();
             #[cfg(feature = "otlp")]
-            let metrics = metrics.clone();
+            let response_telemetry = response_telemetry.clone();
             let parent = parent_context(request.headers()).unwrap_or_default();
             let span = tracer
                 .span_builder("http.request")
                 .with_kind(SpanKind::Server)
                 .start_with_context(&tracer, &parent);
             let request_span = info_span!(
+                target: "telemetry",
                 parent: None,
                 "http.request",
                 service,
@@ -109,27 +113,28 @@ impl Telemetry {
             );
             async move {
                 let response = next.run(request).await;
-                let outcome = if rejected(&response) {
+                let outcome = if is_admission_rejected(&response) {
                     "admission_rejected"
                 } else {
                     "responded"
                 };
-                let duration = start.elapsed().as_secs_f64();
+                let elapsed = start.elapsed();
                 #[cfg(feature = "otlp")]
-                if let Some(metrics) = metrics {
-                    metrics.record(
+                if let Some(telemetry) = response_telemetry {
+                    telemetry.record_response(
                         method_name(&method),
                         route.as_ref().map(MatchedPath::as_str),
                         response.status(),
                         outcome,
-                        duration,
+                        elapsed,
                     );
                 }
                 info!(
+                    target: "telemetry",
                     event = "response",
                     outcome,
                     status = response.status().as_u16(),
-                    duration_ms = duration * 1000.0,
+                    duration_ms = elapsed.as_secs_f64() * 1000.0,
                 );
                 response
             }

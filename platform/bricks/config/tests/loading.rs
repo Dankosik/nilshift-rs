@@ -47,11 +47,7 @@ fn local_profile_supplies_native_limits_and_budgets() {
     assert_eq!(config.server.idle_timeout, Duration::from_secs(30));
     assert!(matches!(config.transport, Transport::Loopback {}));
     assert!(config.otlp.is_none());
-    let shutdown = config.shutdown;
-    assert_eq!(
-        shutdown.withdraw + shutdown.drain + shutdown.cleanup,
-        Duration::from_millis(3500)
-    );
+    assert_eq!(config.shutdown.total_budget(), Duration::from_millis(3500));
 }
 
 const TLS: &str = r#"mode = "tls"

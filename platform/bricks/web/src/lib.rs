@@ -137,11 +137,17 @@ fn is_json(headers: &HeaderMap) -> bool {
     if types.next().is_some() || headers.contains_key(header::CONTENT_ENCODING) {
         return false;
     }
-    let Some(media) = value
-        .to_str()
-        .ok()
-        .and_then(|v| v.parse::<mime::Mime>().ok())
-    else {
+    let Ok(value) = value.to_str() else {
+        return false;
+    };
+    let media = if let Some((kind, params)) = value.split_once(';') {
+        let kind = kind.trim_end_matches([' ', '\t']);
+        let params = params.trim_start_matches([' ', '\t']);
+        format!("{kind};{params}").parse::<mime::Mime>()
+    } else {
+        value.parse()
+    };
+    let Ok(media) = media else {
         return false;
     };
     let mut params = media.params();

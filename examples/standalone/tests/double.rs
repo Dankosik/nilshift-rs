@@ -63,7 +63,15 @@ async fn problem(response: Response, status: u16, code: &str) {
 
 #[tokio::test]
 async fn requires_one_closed_object_with_an_integer_token() {
+    let response = post(r#"{"value":-0}"#).await;
+    assert_eq!(
+        json_body(response, 200, "application/json").await,
+        json!({"result":0})
+    );
     for input in [
+        r#"{"value":-0.0}"#,
+        r#"{"value":-0e0}"#,
+        r#"{"value":00}"#,
         "",
         "{}",
         "null",
@@ -95,6 +103,8 @@ async fn requires_one_closed_object_with_an_integer_token() {
 #[tokio::test]
 async fn only_json_with_optional_utf8_is_supported() {
     for media in [
+        "application/json ; charset=utf-8",
+        "application/json;\tcharset=utf-8",
         "Application/JSON; CHARSET=Utf-8",
         r#"application/json;charset="UTF-8""#,
     ] {
@@ -208,6 +218,28 @@ async fn openapi_operation_matches_the_mounted_router() {
         .as_item()
         .unwrap();
     assert_eq!(Some(actual), ok.content["application/json"].example);
+}
+
+#[test]
+fn openapi_documents_the_wire_ranges_and_problem_fields() {
+    let spec: Value = serde_json::from_str(include_str!("../contracts/openapi.json")).unwrap();
+    let schemas = &spec["components"]["schemas"];
+    for (name, field, min, max) in [
+        ("DoubleRequest", "value", -2147483648_i64, 2147483647_i64),
+        ("DoubleResponse", "result", -4294967296, 4294967294),
+    ] {
+        let schema = &schemas[name];
+        assert_eq!(schema["required"], json!([field]));
+        assert_eq!(schema["additionalProperties"], false);
+        let number = &schema["properties"][field];
+        assert_eq!(number["type"], "integer");
+        assert_eq!(number["minimum"], min);
+        assert_eq!(number["maximum"], max);
+    }
+    let required = schemas["Problem"]["required"].as_array().unwrap();
+    for field in ["status", "code", "title"] {
+        assert!(required.iter().any(|key| key == field));
+    }
 }
 
 #[tokio::test]

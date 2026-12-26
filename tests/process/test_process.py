@@ -478,8 +478,14 @@ class ProcessTests(unittest.TestCase):
         self.start(self.standalone)
         client = self.connect()
         sender = self.connect()
-        sender.request("POST", DOUBLE, b"{", {**JSON, "Content-Length": "10"})
-        self.await_readiness(client, 503)
+        sender.request(
+            "POST", DOUBLE, headers={**JSON, "Content-Length": "10", "Expect": "100-continue"}
+        )
+        with sender.sock.makefile("rb") as response:
+            self.assertIn(b"100 Continue", response.readline())
+            self.assertEqual(response.readline(), b"\r\n")
+        sender.send(b"{")
+        self.probe(client, "/readyz", 503)
         client.request("POST", DOUBLE, b"{", JSON)
         self.problem(client.getresponse(), 503, "unavailable")
         sender.close()

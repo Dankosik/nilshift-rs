@@ -1,0 +1,107 @@
+use std::{
+    panic::AssertUnwindSafe,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::{Context, Poll},
+};
+
+use axum::{
+    body::{Body, Bytes},
+    extract::{Request, State},
+    http::{HeaderValue, Method, header},
+    middleware::Next,
+    response::{IntoResponse, Response},
+};
+use futures_util::FutureExt;
+use hyper::body::{Body as HttpBody, Frame, SizeHint};
+use tokio::{
+    sync::Semaphore,
+    time::{Instant, timeout_at},
+};
+
+use crate::{BodyLimit, Limits, Problem};
+
+#[derive(Clone, Copy)]
+pub struct AdmissionRejected;
+
+pub(crate) async fn admit(
+    State((slots, limits)): State<(Arc<Semaphore>, Limits)>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let complete = Arc::new(AtomicBool::new(request.body().is_end_stream()));
+    let mut response = match request.uri().path() {
+        "/livez" | "/readyz" if request.method() != Method::GET => {
+            ([(header::ALLOW, "GET")], Problem::MethodNotAllowed).into_response()
+        }
+        "/livez" => ().into_response(),
+        "/readyz" if slots.try_acquire().is_ok() => ().into_response(),
+        "/readyz" => rejected(),
+        _ => match slots.try_acquire() {
+            Err(_) => rejected(),
+            Ok(_permit) => {
+                let deadline = Instant::now() + limits.request_timeout;
+                let mut request = request.map(|body| {
+                    Body::new(Upload {
+                        body,
+                        complete: complete.clone(),
+                    })
+                });
+                request
+                    .extensions_mut()
+                    .insert(BodyLimit(limits.max_body_bytes));
+                let work = AssertUnwindSafe(next.run(request)).catch_unwind();
+                match timeout_at(deadline, work).await {
+                    Ok(Err(_)) => Problem::Internal.into_response(),
+                    Ok(Ok(reply)) if Instant::now() < deadline => reply,
+                    _ if complete.load(Ordering::Relaxed) => Problem::Unavailable.into_response(),
+                    _ => Problem::RequestTimeout.into_response(),
+                }
+            }
+        },
+    };
+    if !complete.load(Ordering::Relaxed) {
+        response
+            .headers_mut()
+            .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    }
+    response
+}
+
+fn rejected() -> Response {
+    let mut response = Problem::Unavailable.into_response();
+    response.extensions_mut().insert(AdmissionRejected);
+    response
+}
+
+struct Upload {
+    body: Body,
+    complete: Arc<AtomicBool>,
+}
+
+impl HttpBody for Upload {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
+        let frame = Pin::new(&mut self.body).poll_frame(cx);
+        if matches!(frame, Poll::Ready(None)) || self.body.is_end_stream() {
+            self.complete.store(true, Ordering::Relaxed);
+        }
+        frame
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
+}

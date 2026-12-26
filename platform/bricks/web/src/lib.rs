@@ -11,6 +11,13 @@ use http_body_util::LengthLimitError;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::json;
 
+mod admission;
+mod server;
+mod transfer;
+
+pub use admission::AdmissionRejected;
+pub use server::{Limits, Server, ServerError, Transport};
+
 #[derive(Clone, Copy)]
 pub struct BodyLimit(pub usize);
 
@@ -22,7 +29,13 @@ pub enum Problem {
     MethodNotAllowed,
     TooLarge,
     UnsupportedMediaType,
+    RequestTimeout,
+    Unavailable,
     Internal,
+    Custom {
+        status: StatusCode,
+        code: &'static str,
+    },
 }
 
 pub fn with_fallbacks(router: Router) -> Router {
@@ -41,7 +54,10 @@ impl IntoResponse for Problem {
             Self::UnsupportedMediaType => {
                 (StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type")
             }
+            Self::RequestTimeout => (StatusCode::REQUEST_TIMEOUT, "request_timeout"),
+            Self::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
             Self::Internal => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
+            Self::Custom { status, code } => (status, code),
         };
         let body = json!({
             "status": status.as_u16(),

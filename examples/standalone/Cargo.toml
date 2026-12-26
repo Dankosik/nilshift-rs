@@ -8,6 +8,7 @@ publish.workspace = true
 workspace = true
 
 [features]
+otlp = ["http-api/otlp"]
 tls = ["http-api/tls"]
 
 [dependencies]

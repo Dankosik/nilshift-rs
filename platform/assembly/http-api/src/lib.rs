@@ -82,9 +82,6 @@ fn start<P>(
     settings: config::Config<P>,
     router: impl FnOnce(P) -> Router,
 ) -> Result<Result<(), ServerError>, StartupFailure> {
-    if settings.otlp.is_some() {
-        return Err(StartupFailure("unsupported_feature", "telemetry.otlp"));
-    }
     let transport = transport(settings.transport)?;
     let config::Config {
         server,
@@ -104,10 +101,35 @@ fn start<P>(
         drain: shutdown.drain,
     };
     let runtime = Runtime::new().map_err(|_| StartupFailure("init_failed", "runtime"))?;
+    let telemetry = match settings.otlp {
+        None => telemetry::Telemetry::local(service),
+        #[cfg(not(feature = "otlp"))]
+        Some(_) => return Err(StartupFailure("unsupported_feature", "telemetry.otlp")),
+        #[cfg(feature = "otlp")]
+        Some(otlp) => {
+            use telemetry::ExportError;
+            let ca = config::read_file(&otlp.ca_file, 64 * 1024)
+                .map_err(|e| StartupFailure(e.class, "telemetry.otlp.ca_file"))?;
+            telemetry::Telemetry::otlp(
+                service,
+                &otlp.endpoint,
+                &ca,
+                otlp.export_timeout,
+                runtime.handle(),
+            )
+            .map_err(|error| match error {
+                ExportError::Endpoint => {
+                    StartupFailure("invalid_config", "telemetry.otlp.endpoint")
+                }
+                ExportError::Trust => StartupFailure("invalid_trust", "telemetry.otlp.ca_file"),
+                ExportError::Client => StartupFailure("init_failed", "telemetry.otlp"),
+            })?
+        }
+    };
     let mut deadline = None;
     let outcome = runtime.block_on(async {
         let server_app = Server::new(router(product), transport, limits, |app| {
-            telemetry::observe(app, service, |response| {
+            telemetry.observe(app, |response| {
                 response
                     .extensions()
                     .get::<web::AdmissionRejected>()
@@ -137,12 +159,11 @@ fn start<P>(
         };
         Ok(server_app.serve(listener, stop).await)
     });
-    let remaining = deadline.map_or(shutdown.cleanup, |end| {
-        shutdown
-            .cleanup
-            .min(end.saturating_duration_since(Instant::now()))
-    });
-    runtime.shutdown_timeout(remaining);
+    let cleanup = Instant::now() + shutdown.cleanup;
+    let end = deadline.map_or(cleanup, |end| end.min(cleanup));
+    #[cfg(feature = "otlp")]
+    runtime.block_on(telemetry.shutdown(end));
+    runtime.shutdown_timeout(end.saturating_duration_since(Instant::now()));
     outcome
 }
 

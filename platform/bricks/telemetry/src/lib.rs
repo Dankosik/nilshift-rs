@@ -21,6 +21,11 @@ use opentelemetry_sdk::{
 use tracing::{Instrument, Subscriber, error, info, info_span, subscriber::SetGlobalDefaultError};
 use tracing_subscriber::{filter::filter_fn, fmt, layer::SubscriberExt};
 
+#[cfg(feature = "otlp")]
+mod export;
+#[cfg(feature = "otlp")]
+pub use export::ExportError;
+
 pub fn subscriber(
     writer: impl for<'a> fmt::MakeWriter<'a> + Send + Sync + 'static,
 ) -> impl Subscriber + Send + Sync {
@@ -57,47 +62,83 @@ pub fn stopped(service: &'static str, outcome: &'static str) {
     info!(service, outcome, event = "stopped");
 }
 
-pub fn observe(app: Router, service: &'static str, rejected: fn(&Response) -> bool) -> Router {
-    let tracer = SdkTracerProvider::builder()
-        .with_resource(Resource::builder_empty().with_service_name(service).build())
-        .with_sampler(Sampler::AlwaysOff)
-        .build()
-        .tracer("telemetry");
+pub struct Telemetry {
+    service: &'static str,
+    traces: SdkTracerProvider,
+    #[cfg(feature = "otlp")]
+    metrics: Option<opentelemetry_sdk::metrics::SdkMeterProvider>,
+}
 
-    app.layer(middleware::from_fn(move |request: Request, next: Next| {
-        let start = Instant::now();
-        let parent = parent_context(request.headers()).unwrap_or_default();
-        let span = tracer
-            .span_builder("http.request")
-            .with_kind(SpanKind::Server)
-            .start_with_context(&tracer, &parent);
-        let request_span = info_span!(
-            parent: None,
-            "http.request",
+impl Telemetry {
+    pub fn local(service: &'static str) -> Self {
+        let traces = SdkTracerProvider::builder()
+            .with_resource(Resource::builder_empty().with_service_name(service).build())
+            .with_sampler(Sampler::AlwaysOff)
+            .build();
+        Self {
             service,
-            method = method_name(request.method()),
-            route = request.extensions().get::<MatchedPath>().map(MatchedPath::as_str),
-            trace_id = %span.span_context().trace_id(),
-            span_id = %span.span_context().span_id(),
-        );
-        async move {
-            let response = next.run(request).await;
-            let outcome = if rejected(&response) {
-                "admission_rejected"
-            } else {
-                "responded"
-            };
-            info!(
-                event = "response",
-                outcome,
-                status = response.status().as_u16(),
-                duration_ms = start.elapsed().as_secs_f64() * 1000.0,
-            );
-            response
+            traces,
+            #[cfg(feature = "otlp")]
+            metrics: None,
         }
-        .instrument(request_span)
-        .with_context(Context::new().with_span(span))
-    }))
+    }
+
+    pub fn observe(&self, app: Router, rejected: fn(&Response) -> bool) -> Router {
+        let service = self.service;
+        let tracer = self.traces.tracer("telemetry");
+        #[cfg(feature = "otlp")]
+        let metrics = self.metrics.as_ref().map(export::HttpMetrics::new);
+
+        app.layer(middleware::from_fn(move |request: Request, next: Next| {
+            let start = Instant::now();
+            let route = request.extensions().get::<MatchedPath>().cloned();
+            let method = request.method().clone();
+            #[cfg(feature = "otlp")]
+            let metrics = metrics.clone();
+            let parent = parent_context(request.headers()).unwrap_or_default();
+            let span = tracer
+                .span_builder("http.request")
+                .with_kind(SpanKind::Server)
+                .start_with_context(&tracer, &parent);
+            let request_span = info_span!(
+                parent: None,
+                "http.request",
+                service,
+                method = method_name(&method),
+                route = route.as_ref().map(MatchedPath::as_str),
+                trace_id = %span.span_context().trace_id(),
+                span_id = %span.span_context().span_id(),
+            );
+            async move {
+                let response = next.run(request).await;
+                let outcome = if rejected(&response) {
+                    "admission_rejected"
+                } else {
+                    "responded"
+                };
+                let duration = start.elapsed().as_secs_f64();
+                #[cfg(feature = "otlp")]
+                if let Some(metrics) = metrics {
+                    metrics.record(
+                        method_name(&method),
+                        route.as_ref().map(MatchedPath::as_str),
+                        response.status(),
+                        outcome,
+                        duration,
+                    );
+                }
+                info!(
+                    event = "response",
+                    outcome,
+                    status = response.status().as_u16(),
+                    duration_ms = duration * 1000.0,
+                );
+                response
+            }
+            .instrument(request_span)
+            .with_context(Context::new().with_span(span))
+        }))
+    }
 }
 
 fn method_name(method: &Method) -> &str {

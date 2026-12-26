@@ -98,7 +98,7 @@ async fn handle(_: String) -> StatusCode {
 
 fn app() -> Router {
     let items = Router::new().route("/items/{id}", post(handle));
-    telemetry::observe(Router::new().nest("/v1", items), "example", |_| false)
+    telemetry::Telemetry::local("example").observe(Router::new().nest("/v1", items), |_| false)
 }
 
 #[tokio::test]
@@ -183,7 +183,7 @@ async fn early_rejection_has_no_raw_path_or_extension_method() {
         response.extensions_mut().insert(Rejected);
         response
     });
-    let app = telemetry::observe(router, "example", |response| {
+    let app = telemetry::Telemetry::local("example").observe(router, |response| {
         response.extensions().get::<Rejected>().is_some()
     });
     let mut req = request(None);

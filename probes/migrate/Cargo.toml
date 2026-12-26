@@ -1,0 +1,25 @@
+[package]
+name = "probe-migrate"
+version = "0.0.0"
+
+[package.edition]
+workspace = true
+
+[package.publish]
+workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+riverqueue-migrate = { version = "=0.6.0", default-features = false, features = ["postgres"] }
+sqlx = { workspace = true, features = ["migrate", "macros"] }
+
+[dependencies.tokio]
+workspace = true
+
+[dependencies.probe-db]
+path = "../db"
+
+[features]
+integration = []

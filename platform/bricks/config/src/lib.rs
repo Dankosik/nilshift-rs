@@ -57,6 +57,7 @@ pub enum Transport {
 
 impl Transport {
     pub const SECTION_FIELD: &str = "transport";
+    pub const MODE_FIELD: &str = "transport.mode";
     pub const CERTIFICATE_FILE_FIELD: &str = "transport.certificate_file";
     pub const PRIVATE_KEY_FILE_FIELD: &str = "transport.private_key_file";
 }
@@ -186,20 +187,26 @@ fn load_config<P>(
 ) -> Result<Config<P>, Error> {
     let bytes = read_regular_file(path, CONFIG_BYTES)?;
     let input = str::from_utf8(&bytes).map_err(|_| Error::file("invalid_utf8"))?;
-    let doc: Document = toml::from_str(input).map_err(|_| Error::invalid("document"))?;
-    let otlp = match doc.telemetry {
+    let Document {
+        server,
+        transport,
+        shutdown,
+        telemetry,
+        product: product_table,
+    } = toml::from_str(input).map_err(|_| Error::invalid("document"))?;
+    let otlp = match telemetry {
         Some(table) => {
-            let telemetry: Telemetry = decode_section(table, "telemetry")?;
-            Some(decode_section(telemetry.otlp, Otlp::SECTION_FIELD)?)
+            let Telemetry { otlp } = decode_section(table, "telemetry")?;
+            Some(decode_section(otlp, Otlp::SECTION_FIELD)?)
         }
         None => None,
     };
     let config = Config {
-        server: decode_section(doc.server, Server::SECTION_FIELD)?,
-        transport: decode_section(doc.transport, Transport::SECTION_FIELD)?,
-        shutdown: decode_section(doc.shutdown, "shutdown")?,
+        server: decode_section(server, Server::SECTION_FIELD)?,
+        transport: decode_section(transport, Transport::SECTION_FIELD)?,
+        shutdown: decode_section(shutdown, "shutdown")?,
         otlp,
-        product: product(doc.product)?,
+        product: product(product_table)?,
     };
     config.validate()?;
     Ok(config)

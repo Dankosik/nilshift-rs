@@ -1,6 +1,7 @@
 use std::{
     env,
     ffi::OsString,
+    net::SocketAddr,
     panic,
     path::{Path, PathBuf},
     process::ExitCode,
@@ -110,27 +111,7 @@ fn run_server<P>(
         product,
     } = load(&path).map_err(|config::Error { class, field }| StartupFailure { class, field })?;
     let transport = configure_transport(profile)?;
-    let config::Server {
-        listen,
-        max_connections,
-        max_in_flight,
-        max_body_bytes,
-        header_timeout,
-        request_timeout,
-        write_timeout,
-        idle_timeout,
-    } = server;
-    let limits = Limits {
-        max_connections: max_connections.get(),
-        max_in_flight: max_in_flight.get(),
-        max_body_bytes: max_body_bytes.get(),
-        header_timeout,
-        request_timeout,
-        write_timeout,
-        idle_timeout,
-        withdraw: shutdown.withdraw,
-        drain: shutdown.drain,
-    };
+    let (listen, limits) = server_settings(server, &shutdown);
     let runtime = Runtime::new().map_err(|_| StartupFailure {
         class: "init_failed",
         field: "runtime",
@@ -183,6 +164,31 @@ fn run_server<P>(
         outcome: outcome.unwrap_or_else(Outcome::StartupFailed),
         diagnostics_deadline: deadlines.diagnostics,
     })
+}
+
+fn server_settings(server: config::Server, shutdown: &config::Shutdown) -> (SocketAddr, Limits) {
+    let config::Server {
+        listen,
+        max_connections,
+        max_in_flight,
+        max_body_bytes,
+        header_timeout,
+        request_timeout,
+        write_timeout,
+        idle_timeout,
+    } = server;
+    let limits = Limits {
+        max_connections: max_connections.get(),
+        max_in_flight: max_in_flight.get(),
+        max_body_bytes: max_body_bytes.get(),
+        header_timeout,
+        request_timeout,
+        write_timeout,
+        idle_timeout,
+        withdraw: shutdown.withdraw,
+        drain: shutdown.drain,
+    };
+    (listen, limits)
 }
 
 fn cleanup_deadlines(
@@ -255,7 +261,7 @@ fn configure_transport(profile: config::Transport) -> Result<Transport, StartupF
         #[cfg(not(feature = "tls"))]
         config::Transport::Tls { .. } => Err(StartupFailure {
             class: "unsupported_feature",
-            field: "transport.mode",
+            field: config::Transport::MODE_FIELD,
         }),
         #[cfg(feature = "tls")]
         config::Transport::Tls {

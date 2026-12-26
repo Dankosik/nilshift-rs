@@ -1,0 +1,20 @@
+[package]
+name = "telemetry"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+axum = { workspace = true, features = ["matched-path"] }
+opentelemetry = { workspace = true, features = ["trace"] }
+opentelemetry_sdk = { workspace = true, features = ["trace"] }
+tracing.workspace = true
+tracing-subscriber = { workspace = true, features = ["fmt", "json"] }
+
+[dev-dependencies]
+serde_json.workspace = true
+tokio.workspace = true
+tower = { workspace = true, features = ["util"] }

@@ -663,6 +663,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "http-api"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "config",
+ "serde",
+ "telemetry",
+ "tls",
+ "tokio",
+ "web",
+]
+
+[[package]]
 name = "http-body"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1904,6 +1917,7 @@ name = "standalone"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "http-api",
  "openapiv3",
  "serde",
  "serde_json",

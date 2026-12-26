@@ -7,8 +7,12 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+tls = ["http-api/tls"]
+
 [dependencies]
 axum.workspace = true
+http-api = { path = "../../platform/assembly/http-api" }
 serde.workspace = true
 web = { path = "../../platform/bricks/web" }
 

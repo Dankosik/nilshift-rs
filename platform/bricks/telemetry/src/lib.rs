@@ -49,6 +49,10 @@ pub fn started(service: &'static str, port: u16) {
     info!(service, port, event = "started");
 }
 
+pub fn panicked(service: &'static str) {
+    error!(service, event = "panic");
+}
+
 pub fn stopped(service: &'static str, outcome: &'static str) {
     info!(service, outcome, event = "stopped");
 }

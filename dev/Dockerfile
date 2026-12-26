@@ -5,6 +5,7 @@ COPY Cargo.toml Cargo.lock ./
 COPY probes ./probes
 COPY platform ./platform
 COPY examples ./examples
+COPY tests ./tests
 RUN cargo fetch --locked
 ARG PACKAGE=probe-producer
 RUN --network=none cargo build --frozen --release -p "$PACKAGE" && cp "target/release/$PACKAGE" /probe

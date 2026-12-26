@@ -1362,6 +1362,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "process-fixture"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "http-api",
+]
+
+[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"

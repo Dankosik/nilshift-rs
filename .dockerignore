@@ -13,3 +13,5 @@
 !platform/assembly/*/src/*.rs
 !examples/*/Cargo.toml
 !examples/*/src/*.rs
+!tests/*/Cargo.toml
+!tests/*/src/*.rs

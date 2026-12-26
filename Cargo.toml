@@ -1,5 +1,5 @@
 [workspace]
-members = ["platform/bricks/*", "platform/assembly/*", "examples/*", "probes/*"]
+members = ["platform/bricks/*", "platform/assembly/*", "examples/*", "probes/*", "tests/*"]
 resolver = "3"
 
 [workspace.package]

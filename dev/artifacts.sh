@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export LC_ALL=C
 cd "$(dirname "$0")/.."
 out="$(cargo metadata --locked --no-deps --format-version 1 | jq -r .target_directory)/release"
 mkdir -p "$out"

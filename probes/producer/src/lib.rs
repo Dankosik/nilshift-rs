@@ -19,7 +19,7 @@ pub type Reply = oneshot::Receiver<Result<Outcome, Error>>;
 pub struct Commands {
     pool: PgPool,
     queue: Client,
-    active: JoinSet<()>,
+    active: JoinSet<Result<(), Error>>,
 }
 
 impl Commands {
@@ -34,7 +34,7 @@ impl Commands {
 
     pub fn submit(&mut self, key: i64, action: Action) -> Result<Reply, Error> {
         while let Some(done) = self.active.try_join_next() {
-            done?;
+            done??;
         }
         if self.active.len() >= 4 {
             return Err("at capacity".into());
@@ -44,17 +44,21 @@ impl Commands {
         let queue = self.queue.clone();
         self.active.spawn(async move {
             let result = execute(&pool, &queue, key, action, &send).await;
-            let _ = send.send(result);
+            match send.send(result) {
+                Err(Ok(Outcome::CommitUnknown) | Err(_)) => Err("unobserved write outcome".into()),
+                _ => Ok(()),
+            }
         });
         Ok(receive)
     }
 
     pub async fn drain(mut self) -> Result<(), Error> {
         timeout(Duration::from_secs(15), async {
+            let mut result = Ok(());
             while let Some(done) = self.active.join_next().await {
-                done?;
+                result = result.and(done.map_err(Error::from).and_then(|task| task));
             }
-            Ok::<_, Error>(())
+            result
         })
         .await?
     }
@@ -102,7 +106,7 @@ async fn stage(
     action: Action,
 ) -> Result<Outcome, Error> {
     let id = sqlx::query_scalar::<_, i64>(
-        "INSERT INTO commands(request_key,action) VALUES($1,$2) ON CONFLICT DO NOTHING RETURNING id"
+        "INSERT INTO commands(request_key,action) VALUES($1,$2) ON CONFLICT (request_key) DO NOTHING RETURNING id"
     ).bind(key).bind(action.name()).fetch_optional(&mut **tx).await?;
     let Some(id) = id else {
         let (id, original): (i64, String) =

@@ -30,7 +30,6 @@ CREATE ROLE probe_migrate LOGIN PASSWORD '$migrate';
 CREATE ROLE probe_producer LOGIN PASSWORD '$producer';
 CREATE ROLE probe_worker LOGIN PASSWORD '$worker';
 GRANT CONNECT ON DATABASE phase_zero TO probe_migrate, probe_producer, probe_worker;
-GRANT TEMPORARY ON DATABASE phase_zero TO probe_migrate;
 ALTER SCHEMA public OWNER TO probe_migrate;
 ALTER DATABASE phase_zero SET statement_timeout = '10s';
 ALTER DATABASE phase_zero SET lock_timeout = '5s';
@@ -67,11 +66,32 @@ send() {
     PROBE_PASSWORD="$producer" "$bin"/probe-producer "$@"
 }
 
-sql -c "REVOKE INSERT ON confirmations FROM probe_worker"
-if migrate_once; then
-    echo "Missing grant passed verification" >&2; exit 1
-fi
-sql -c "GRANT INSERT ON confirmations TO probe_worker"
+expect_rejection() {
+    local reason="$1" output
+    shift
+    if output="$(send "$@" 2>&1)" || [[ "$output" != *"$reason"* ]]; then
+        echo "Expected producer refusal with $reason" >&2
+        exit 1
+    fi
+}
+
+verify_drift() {
+    local error
+    sql -c "$1"
+    if error="$(migrate_once 2>&1)" || [[ "$error" != *"migration postconditions failed"* ]]; then
+        echo "Unexpected verification result after $1" >&2; exit 1
+    fi
+    sql -c "$2"
+}
+verify_drift "REVOKE INSERT ON confirmations FROM probe_worker" "GRANT INSERT ON confirmations TO probe_worker"
+verify_drift "REVOKE SELECT ON commands FROM probe_producer" "GRANT SELECT ON commands TO probe_producer"
+verify_drift "REVOKE UPDATE ON river_job FROM probe_worker" "GRANT UPDATE ON river_job TO probe_worker"
+verify_drift "ALTER TABLE commands DROP CONSTRAINT commands_pkey" "ALTER TABLE commands ADD PRIMARY KEY (request_key)"
+sql -c "ALTER TABLE commands DROP CONSTRAINT commands_pkey"
+expect_rejection 42P10 1 confirm
+expect "SELECT count(*) FROM commands" 0
+expect "SELECT count(*) FROM river_job" 0
+sql -c "ALTER TABLE commands ADD PRIMARY KEY (request_key)"
 migrate_once
 for role in probe_worker probe_producer; do
     expect "SELECT has_schema_privilege('$role','public','CREATE') OR has_table_privilege('$role','river_migration','INSERT') OR has_table_privilege('$role','_sqlx_migrations','SELECT')" f
@@ -79,19 +99,21 @@ done
 echo "PASS migration recheck and role separation"
 
 sql -c "REVOKE USAGE ON SEQUENCE river_job_id_seq FROM probe_producer"
-if send 1 confirm; then
-    echo "Missing enqueue privilege accepted" >&2; exit 1
-fi
+expect_rejection 42501 1 confirm
 expect "SELECT count(*) FROM commands" 0
 expect "SELECT count(*) FROM river_job" 0
 sql -c "GRANT USAGE ON SEQUENCE river_job_id_seq TO probe_producer"
+sql -c "REVOKE UPDATE (kind) ON river_job FROM probe_producer"
+expect_rejection 42501 1 confirm
+expect "SELECT count(*) FROM commands" 0
+expect "SELECT count(*) FROM river_job" 0
+sql -c "GRANT UPDATE (kind) ON river_job TO probe_producer"
 send 1 confirm
 send 1 confirm
-if send 1 cancel; then
-    echo "Unexpected acceptance of changed intent" >&2; exit 1
-fi
+expect_rejection Mismatch 1 cancel
 expect "SELECT count(*) FROM commands" 1
 expect "SELECT count(*) FROM river_job" 1
+expect "SELECT count(*) FROM commands c JOIN river_job j ON c.id=(j.args->>'id')::bigint WHERE c.xmin=j.xmin" 1
 send 2 cancel
 send 3 fail
 echo "PASS enqueue rollback, replay and intent conflict"
@@ -125,6 +147,7 @@ second=$!
 await_sql "SELECT leader_id FROM river_leader" beta
 await_sql "SELECT count(*) FROM river_job WHERE state='completed' AND attempt=2" 1
 expect "SELECT count(*) FROM confirmations" 2
+expect "SELECT count(*) FROM confirmations c JOIN river_job j ON c.id=(j.args->>'id')::bigint WHERE j.state='completed' AND j.attempt=2 AND c.xmin=j.xmin" 1
 check_cleanup
 kill -TERM "$second"
 wait "$second"
@@ -140,6 +163,7 @@ fi
 sql <<'SQL'
 CREATE TABLE accepted_requests (id bigint PRIMARY KEY);
 INSERT INTO accepted_requests SELECT generate_series(101,104);
+INSERT INTO accepted_requests VALUES (106);
 ALTER TABLE commands ADD CONSTRAINT accepted_only FOREIGN KEY (request_key)
     REFERENCES accepted_requests (id) DEFERRABLE INITIALLY DEFERRED NOT VALID;
 CREATE FUNCTION pause_commit() RETURNS trigger LANGUAGE plpgsql AS $$

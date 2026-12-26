@@ -1,10 +1,11 @@
 use probe_db::Error;
+use riverqueue_migrate::PostgresMigrator;
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use std::time::Duration;
 
-pub async fn session() -> Result<PgPool, Error> {
+pub async fn prepare_queue() -> Result<PgPool, Error> {
     let connected = std::sync::atomic::AtomicBool::new(false);
-    Ok(PgPoolOptions::new()
+    let pool = PgPoolOptions::new()
         .max_connections(1)
         .max_lifetime(None)
         .idle_timeout(None)
@@ -22,5 +23,22 @@ pub async fn session() -> Result<PgPool, Error> {
             })
         })
         .connect_with(probe_db::options("probe_migrate")?)
-        .await?)
+        .await?;
+    let river = PostgresMigrator::new(pool.clone());
+    river.migrate_up().await?;
+    if !river.validate(None).await?.is_valid() {
+        return Err("unexpected queue schema".into());
+    }
+    Ok(pool)
+}
+
+pub async fn apply_service(pool: &PgPool) -> Result<(), Error> {
+    sqlx::migrate!().run(pool).await?;
+    let verified: bool = sqlx::query_scalar(include_str!("verify.sql"))
+        .fetch_one(pool)
+        .await?;
+    if !verified {
+        return Err("migration postconditions failed".into());
+    }
+    Ok(())
 }

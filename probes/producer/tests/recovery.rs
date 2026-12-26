@@ -207,34 +207,56 @@ impl Gate {
 
 #[tokio::test]
 async fn missing_commit_reply_is_unknown_and_same_key_recovers_once() -> Result<(), Error> {
+    lose_ack(103, false).await
+}
+
+#[tokio::test]
+async fn lost_ack_after_disconnect_reaches_supervisor() -> Result<(), Error> {
+    lose_ack(106, true).await
+}
+
+async fn lose_ack(key: i64, disconnect: bool) -> Result<(), Error> {
     let db = connect().await?;
-    let held = lock(&db, 103).await?;
+    let held = lock(&db, key).await?;
     let gate = Gate::open().await?;
     let mut commands = Commands::new(gate.pool.clone())?;
-    let reply = commands.submit(103, Action::Confirm)?;
-    wait_for(&db, COMMIT_BLOCKED, 103).await?;
+    let reply = commands.submit(key, Action::Confirm)?;
+    wait_for(&db, COMMIT_BLOCKED, key).await?;
+    let reply = if disconnect {
+        drop(reply);
+        None
+    } else {
+        Some(reply)
+    };
     gate.pause.send(()).unwrap();
     gate.paused.await?;
     held.commit().await?;
     wait_for(
         &db,
         "SELECT EXISTS(SELECT FROM commands WHERE request_key=$1)",
-        103,
+        key,
     )
     .await?;
-    let (id, jobs) = row(&db, 103).await?;
+    let (id, jobs) = row(&db, key).await?;
     assert_eq!(jobs, 1);
     drop(gate.resume);
     gate.task.await??;
 
-    assert_eq!(reply.await??, Outcome::CommitUnknown);
-    commands.drain().await?;
+    if let Some(reply) = reply {
+        assert_eq!(reply.await??, Outcome::CommitUnknown);
+        commands.drain().await?;
+    } else {
+        assert_eq!(
+            commands.drain().await.unwrap_err().to_string(),
+            "unobserved write outcome"
+        );
+    }
     gate.pool.close().await;
     let mut retry = Commands::new(db.clone())?;
-    let result = retry.submit(103, Action::Confirm)?;
+    let result = retry.submit(key, Action::Confirm)?;
     retry.drain().await?;
     assert_eq!(result.await??, Outcome::Replay(id));
-    assert_eq!(row(&db, 103).await?, (id, 1));
+    assert_eq!(row(&db, key).await?, (id, 1));
     db.close().await;
     Ok(())
 }

@@ -147,6 +147,27 @@ async fn only_json_with_optional_utf8_is_supported() {
 }
 
 #[tokio::test]
+async fn json_checks_media_type_and_body_budget_before_parsing_content_length() {
+    for (router, media, status, code) in [
+        (
+            standalone::router(),
+            "text/plain",
+            415,
+            "unsupported_media_type",
+        ),
+        (standalone::router(), "application/json", 500, "internal"),
+        (app(128), "application/json", 400, "invalid_request"),
+    ] {
+        let request = Request::post("/v1/double")
+            .header(header::CONTENT_TYPE, media)
+            .header(header::CONTENT_LENGTH, "invalid")
+            .body(Body::from(r#"{"value":5}"#))
+            .unwrap();
+        problem(router.oneshot(request).await.unwrap(), status, code).await;
+    }
+}
+
+#[tokio::test]
 async fn limits_actual_bytes_and_requires_an_installed_budget() {
     let request = || {
         Request::post("/v1/double")

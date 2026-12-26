@@ -1,3 +1,7 @@
+use std::io::ErrorKind;
+
+#[cfg(feature = "otlp")]
+use opentelemetry_sdk::metrics::SdkMeterProvider;
 use opentelemetry_sdk::{
     Resource,
     trace::{Sampler, SdkTracerProvider},
@@ -43,15 +47,28 @@ pub fn panicked(service: &'static str) {
     error!(target: TELEMETRY_TARGET, service, event = "panic");
 }
 
-pub fn stopped(service: &'static str, outcome: &'static str) {
-    info!(target: TELEMETRY_TARGET, service, outcome, event = "stopped");
+pub fn stopped(service: &'static str, outcome: &'static str, io_error_kind: Option<ErrorKind>) {
+    info!(
+        target: TELEMETRY_TARGET,
+        service,
+        outcome,
+        io_error_kind = io_error_kind.map(tracing::field::debug),
+        event = "stopped",
+    );
 }
 
 pub struct Telemetry {
     service: &'static str,
-    traces: SdkTracerProvider,
+    providers: Providers,
+}
+
+enum Providers {
+    Local(SdkTracerProvider),
     #[cfg(feature = "otlp")]
-    metrics: Option<opentelemetry_sdk::metrics::SdkMeterProvider>,
+    Otlp {
+        traces: SdkTracerProvider,
+        metrics: SdkMeterProvider,
+    },
 }
 
 impl Telemetry {
@@ -62,9 +79,7 @@ impl Telemetry {
             .build();
         Self {
             service,
-            traces,
-            #[cfg(feature = "otlp")]
-            metrics: None,
+            providers: Providers::Local(traces),
         }
     }
 }

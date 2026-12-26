@@ -11,7 +11,7 @@ use axum::Router;
 use serde::de::DeserializeOwned;
 use tokio::{
     net::TcpListener,
-    runtime::Runtime,
+    runtime::{Handle, Runtime},
     signal::unix::{SignalKind, signal},
     time::Instant,
 };
@@ -38,6 +38,11 @@ struct RuntimeExit {
     diagnostics_deadline: Instant,
 }
 
+struct CleanupDeadlines {
+    runtime: Instant,
+    diagnostics: Instant,
+}
+
 enum Outcome {
     StartupFailed(StartupFailure),
     Stopped(Result<(), ServerError>),
@@ -58,16 +63,16 @@ fn process<P>(
     };
     let exit = match outcome {
         Outcome::Stopped(Ok(())) => {
-            telemetry::stopped(service, "drained");
+            telemetry::stopped(service, "drained", None);
             ExitCode::SUCCESS
         }
         Outcome::Stopped(Err(error)) => {
-            let outcome = match error {
-                ServerError::DrainTimeout => "drain_timeout",
-                ServerError::Accept(_) => "accept_failed",
-                ServerError::NonLoopback => "invalid_server",
+            let (outcome, io_error_kind) = match error {
+                ServerError::DrainTimeout => ("drain_timeout", None),
+                ServerError::Listener(kind) => ("accept_failed", Some(kind)),
+                ServerError::NonLoopback => ("invalid_server", None),
             };
-            telemetry::stopped(service, outcome);
+            telemetry::stopped(service, outcome, io_error_kind);
             ExitCode::FAILURE
         }
         Outcome::StartupFailed(StartupFailure { class, field }) => {
@@ -103,7 +108,7 @@ fn run_server<P>(
         otlp,
         product,
     } = load(&path).map_err(|config::Error { class, field }| StartupFailure { class, field })?;
-    let transport = transport(profile)?;
+    let transport = configure_transport(profile)?;
     let config::Server {
         listen,
         max_connections,
@@ -129,15 +134,15 @@ fn run_server<P>(
         class: "init_failed",
         field: "runtime",
     })?;
-    let telemetry = configure_telemetry(service, otlp, &runtime)?;
-    let mut signal_cleanup_cap = None;
+    let telemetry = configure_telemetry(service, otlp, runtime.handle())?;
+    let mut shutdown_deadline = None;
     let outcome = runtime.block_on(async {
         let server_app = Server::new(router(product), transport, limits, |app| {
             telemetry.observe(app, web::was_admission_rejected)
         })
         .map_err(|_| StartupFailure {
             class: "invalid_config",
-            field: "server",
+            field: config::Server::SECTION_FIELD,
         })?;
         let mut term = signal(SignalKind::terminate()).map_err(|_| StartupFailure {
             class: "init_failed",
@@ -164,71 +169,86 @@ fn run_server<P>(
                 _ = interrupt.recv() => {}
             }
             let now = Instant::now();
-            signal_cleanup_cap = Some(now + shutdown.total_budget());
+            shutdown_deadline = Some(now + shutdown.total_budget());
             now
         };
         Ok(Outcome::Stopped(server_app.serve(listener, stop).await))
     });
-    let now = Instant::now();
-    let cleanup = now + shutdown.cleanup;
-    let diagnostics_deadline = signal_cleanup_cap.map_or(cleanup, |cap| cap.min(cleanup));
-    let log_reserve =
-        (diagnostics_deadline.saturating_duration_since(now) / 10).min(Duration::from_millis(20));
-    let runtime_end = diagnostics_deadline - log_reserve;
+    let deadlines = cleanup_deadlines(Instant::now(), shutdown.cleanup, shutdown_deadline);
     #[cfg(feature = "otlp")]
-    runtime.block_on(telemetry.shutdown(runtime_end));
-    runtime.shutdown_timeout(runtime_end.saturating_duration_since(Instant::now()));
+    runtime.block_on(telemetry.shutdown(deadlines.runtime));
+    runtime.shutdown_timeout(deadlines.runtime.saturating_duration_since(Instant::now()));
     Ok(RuntimeExit {
         outcome: outcome.unwrap_or_else(Outcome::StartupFailed),
-        diagnostics_deadline,
+        diagnostics_deadline: deadlines.diagnostics,
+    })
+}
+
+fn cleanup_deadlines(
+    now: Instant,
+    cleanup_duration: Duration,
+    shutdown_deadline: Option<Instant>,
+) -> CleanupDeadlines {
+    let cleanup_deadline = now + cleanup_duration;
+    let diagnostics = shutdown_deadline.map_or(cleanup_deadline, |cap| cap.min(cleanup_deadline));
+    let log_reserve =
+        (diagnostics.saturating_duration_since(now) / 10).min(Duration::from_millis(20));
+    CleanupDeadlines {
+        runtime: diagnostics - log_reserve,
+        diagnostics,
+    }
+}
+
+#[cfg(any(feature = "tls", feature = "otlp"))]
+fn read_startup_pem(
+    path: &Path,
+    max_bytes: usize,
+    field: &'static str,
+) -> Result<Vec<u8>, StartupFailure> {
+    config::read_regular_file(path, max_bytes).map_err(|error| StartupFailure {
+        class: error.class,
+        field,
     })
 }
 
 fn configure_telemetry(
     service: &'static str,
     profile: Option<config::Otlp>,
-    _runtime: &Runtime,
+    _handle: &Handle,
 ) -> Result<telemetry::Telemetry, StartupFailure> {
     match profile {
         None => Ok(telemetry::Telemetry::local(service)),
         #[cfg(not(feature = "otlp"))]
         Some(_) => Err(StartupFailure {
             class: "unsupported_feature",
-            field: "telemetry.otlp",
+            field: config::Otlp::SECTION_FIELD,
         }),
         #[cfg(feature = "otlp")]
         Some(otlp) => {
             use telemetry::ExportError;
-            let ca = config::read_file(&otlp.ca_file, 64 * 1024).map_err(|e| StartupFailure {
-                class: e.class,
-                field: config::Otlp::CA_FILE_FIELD,
-            })?;
-            telemetry::Telemetry::otlp(
-                service,
-                &otlp.endpoint,
-                &ca,
-                otlp.export_timeout,
-                _runtime.handle(),
-            )
-            .map_err(|error| match error {
-                ExportError::Endpoint => StartupFailure {
-                    class: "invalid_config",
-                    field: config::Otlp::ENDPOINT_FIELD,
-                },
-                ExportError::Trust => StartupFailure {
-                    class: "invalid_trust",
-                    field: config::Otlp::CA_FILE_FIELD,
-                },
-                ExportError::Client => StartupFailure {
-                    class: "init_failed",
-                    field: "telemetry.otlp",
-                },
-            })
+            const MAX_CA_PEM_BYTES: usize = 64 * 1024;
+            let ca =
+                read_startup_pem(&otlp.ca_file, MAX_CA_PEM_BYTES, config::Otlp::CA_FILE_FIELD)?;
+            telemetry::Telemetry::otlp(service, &otlp.endpoint, &ca, otlp.export_timeout, _handle)
+                .map_err(|error| match error {
+                    ExportError::Endpoint => StartupFailure {
+                        class: "invalid_config",
+                        field: config::Otlp::ENDPOINT_FIELD,
+                    },
+                    ExportError::Trust => StartupFailure {
+                        class: "invalid_trust",
+                        field: config::Otlp::CA_FILE_FIELD,
+                    },
+                    ExportError::Initialization => StartupFailure {
+                        class: "init_failed",
+                        field: config::Otlp::SECTION_FIELD,
+                    },
+                })
         }
     }
 }
 
-fn transport(profile: config::Transport) -> Result<Transport, StartupFailure> {
+fn configure_transport(profile: config::Transport) -> Result<Transport, StartupFailure> {
     match profile {
         config::Transport::Loopback {} => Ok(Transport::Loopback),
         #[cfg(not(feature = "tls"))]
@@ -243,23 +263,19 @@ fn transport(profile: config::Transport) -> Result<Transport, StartupFailure> {
             handshake_timeout,
         } => {
             const MAX_IDENTITY_PEM_BYTES: usize = 64 * 1024;
-            let chain =
-                config::read_file(&certificate_file, MAX_IDENTITY_PEM_BYTES).map_err(|e| {
-                    StartupFailure {
-                        class: e.class,
-                        field: config::Transport::CERTIFICATE_FILE_FIELD,
-                    }
-                })?;
-            let key =
-                config::read_file(&private_key_file, MAX_IDENTITY_PEM_BYTES).map_err(|e| {
-                    StartupFailure {
-                        class: e.class,
-                        field: config::Transport::PRIVATE_KEY_FILE_FIELD,
-                    }
-                })?;
+            let chain = read_startup_pem(
+                &certificate_file,
+                MAX_IDENTITY_PEM_BYTES,
+                config::Transport::CERTIFICATE_FILE_FIELD,
+            )?;
+            let key = read_startup_pem(
+                &private_key_file,
+                MAX_IDENTITY_PEM_BYTES,
+                config::Transport::PRIVATE_KEY_FILE_FIELD,
+            )?;
             let config = tls::server_config(&chain, &key).map_err(|_| StartupFailure {
                 class: "invalid_identity",
-                field: "transport",
+                field: config::Transport::SECTION_FIELD,
             })?;
             Ok(Transport::Tls {
                 config: config.into(),
@@ -272,6 +288,27 @@ fn transport(profile: config::Transport) -> Result<Transport, StartupFailure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cleanup_shares_the_remaining_budget_with_local_logs() {
+        let now = Instant::now();
+        let cleanup = Duration::from_secs(1);
+        for cap in [None, Some(now + Duration::from_secs(2))] {
+            let deadlines = cleanup_deadlines(now, cleanup, cap);
+            assert_eq!(deadlines.diagnostics, now + cleanup);
+            assert_eq!(deadlines.runtime, now + Duration::from_millis(980));
+        }
+
+        let short = now + Duration::from_micros(15_005);
+        let deadlines = cleanup_deadlines(now, cleanup, Some(short));
+        assert_eq!(deadlines.diagnostics, short);
+        assert_eq!(deadlines.runtime, now + Duration::from_nanos(13_504_500));
+
+        let expired = now - Duration::from_millis(1);
+        let deadlines = cleanup_deadlines(now, cleanup, Some(expired));
+        assert_eq!(deadlines.diagnostics, expired);
+        assert_eq!(deadlines.runtime, expired);
+    }
 
     #[test]
     fn exactly_one_explicit_path() {

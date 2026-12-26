@@ -28,14 +28,21 @@ use {
     std::time::Duration,
 };
 
-use crate::{TELEMETRY_TARGET, Telemetry};
+use crate::{Providers, TELEMETRY_TARGET, Telemetry};
 
 impl Telemetry {
     pub fn observe(&self, app: Router, is_admission_rejected: fn(&Response) -> bool) -> Router {
         let service = self.service;
-        let tracer = self.traces.tracer("telemetry");
+        #[cfg(not(feature = "otlp"))]
+        let Providers::Local(traces) = &self.providers;
         #[cfg(feature = "otlp")]
-        let response_telemetry = self.metrics.as_ref().map(HttpResponseTelemetry::new);
+        let (traces, metrics) = match &self.providers {
+            Providers::Local(traces) => (traces, None),
+            Providers::Otlp { traces, metrics } => (traces, Some(metrics)),
+        };
+        let tracer = traces.tracer("telemetry");
+        #[cfg(feature = "otlp")]
+        let response_telemetry = metrics.map(HttpResponseTelemetry::new);
 
         app.layer(middleware::from_fn(move |request: Request, next: Next| {
             let start = Instant::now();
@@ -109,14 +116,18 @@ fn method_label(method: &Method) -> &str {
 fn parent_context(headers: &HeaderMap) -> Option<Context> {
     let mut values = headers.get_all("traceparent").iter();
     let value = values.next()?.to_str().ok()?.trim();
-    if values.next().is_some()
-        || !value.split('-').take(4).map(str::len).eq([2, 32, 16, 2])
-        || value
-            .bytes()
-            .take(55)
-            .any(|b| b.is_ascii_uppercase() || b == b'+')
-        || (value.starts_with("00-") && value.len() != 55)
-    {
+    if values.next().is_some() {
+        return None;
+    }
+
+    let mut parts = value.splitn(5, '-');
+    for width in [2, 32, 16, 2] {
+        let part = parts.next()?;
+        if part.len() != width || part.bytes().any(|b| b.is_ascii_uppercase() || b == b'+') {
+            return None;
+        }
+    }
+    if value.starts_with("00-") && parts.next().is_some() {
         return None;
     }
     let carrier = HashMap::from([("traceparent".to_owned(), value.to_owned())]);

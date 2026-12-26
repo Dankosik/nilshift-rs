@@ -86,6 +86,8 @@ The [web brick](../platform/bricks/web/README.md) provides bounded JSON extracti
 
 Use these local values in `services/preview/config/local.toml`. Pick operating limits from your workload. Allow at least the request and write budgets together for drain.
 
+The configuration, TLS certificate chain, TLS private key and OTLP CA certificate must be regular files. Startup opens each file in nonblocking mode before checking its type, so it can reject a named pipe without waiting for a writer.
+
 ```toml
 [server]
 listen = "127.0.0.1:8082"

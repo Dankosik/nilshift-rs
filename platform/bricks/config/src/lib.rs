@@ -39,6 +39,7 @@ pub struct Server {
 }
 
 impl Server {
+    pub const SECTION_FIELD: &str = "server";
     pub const LISTEN_FIELD: &str = "server.listen";
 }
 
@@ -55,6 +56,7 @@ pub enum Transport {
 }
 
 impl Transport {
+    pub const SECTION_FIELD: &str = "transport";
     pub const CERTIFICATE_FILE_FIELD: &str = "transport.certificate_file";
     pub const PRIVATE_KEY_FILE_FIELD: &str = "transport.private_key_file";
 }
@@ -70,6 +72,17 @@ pub struct Shutdown {
     pub cleanup: Duration,
 }
 
+impl Shutdown {
+    pub fn total_budget(&self) -> Duration {
+        let Self {
+            withdraw,
+            drain,
+            cleanup,
+        } = *self;
+        withdraw + drain + cleanup
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Otlp {
@@ -80,6 +93,7 @@ pub struct Otlp {
 }
 
 impl Otlp {
+    pub const SECTION_FIELD: &str = "telemetry.otlp";
     pub const ENDPOINT_FIELD: &str = "telemetry.otlp.endpoint";
     pub const CA_FILE_FIELD: &str = "telemetry.otlp.ca_file";
 }
@@ -123,11 +137,11 @@ pub fn load(path: &Path) -> Result<Config<()>, Error> {
 
 pub fn load_with_product<P: DeserializeOwned>(path: &Path) -> Result<Config<P>, Error> {
     load_config(path, |product| {
-        section(product.ok_or_else(|| Error::invalid("product"))?, "product")
+        decode_section(product.ok_or_else(|| Error::invalid("product"))?, "product")
     })
 }
 
-pub fn read_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, Error> {
+pub fn read_regular_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, Error> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
@@ -170,36 +184,25 @@ fn load_config<P>(
     path: &Path,
     product: impl FnOnce(Option<toml::Table>) -> Result<P, Error>,
 ) -> Result<Config<P>, Error> {
-    let bytes = read_file(path, CONFIG_BYTES)?;
+    let bytes = read_regular_file(path, CONFIG_BYTES)?;
     let input = str::from_utf8(&bytes).map_err(|_| Error::file("invalid_utf8"))?;
     let doc: Document = toml::from_str(input).map_err(|_| Error::invalid("document"))?;
     let otlp = match doc.telemetry {
         Some(table) => {
-            let telemetry: Telemetry = section(table, "telemetry")?;
-            Some(section(telemetry.otlp, "telemetry.otlp")?)
+            let telemetry: Telemetry = decode_section(table, "telemetry")?;
+            Some(decode_section(telemetry.otlp, Otlp::SECTION_FIELD)?)
         }
         None => None,
     };
     let config = Config {
-        server: section(doc.server, "server")?,
-        transport: section(doc.transport, "transport")?,
-        shutdown: section(doc.shutdown, "shutdown")?,
+        server: decode_section(doc.server, Server::SECTION_FIELD)?,
+        transport: decode_section(doc.transport, Transport::SECTION_FIELD)?,
+        shutdown: decode_section(doc.shutdown, "shutdown")?,
         otlp,
         product: product(doc.product)?,
     };
     config.validate()?;
     Ok(config)
-}
-
-impl Shutdown {
-    pub fn total_budget(&self) -> Duration {
-        let Self {
-            withdraw,
-            drain,
-            cleanup,
-        } = *self;
-        withdraw + drain + cleanup
-    }
 }
 
 impl<P> Config<P> {
@@ -248,7 +251,10 @@ impl<P> Config<P> {
     }
 }
 
-fn section<T: DeserializeOwned>(table: toml::Table, field: &'static str) -> Result<T, Error> {
+fn decode_section<T: DeserializeOwned>(
+    table: toml::Table,
+    field: &'static str,
+) -> Result<T, Error> {
     table.try_into().map_err(|_| Error::invalid(field))
 }
 

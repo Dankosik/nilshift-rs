@@ -39,7 +39,7 @@ pub struct InvalidLimits;
 #[derive(Debug, PartialEq, Eq)]
 pub enum ServerError {
     NonLoopback,
-    Accept(io::ErrorKind),
+    Listener(io::ErrorKind),
     DrainTimeout,
 }
 
@@ -131,7 +131,7 @@ impl Server {
             Transport::Loopback => {
                 let address = listener
                     .local_addr()
-                    .map_err(|error| ServerError::Accept(error.kind()))?;
+                    .map_err(|error| ServerError::Listener(error.kind()))?;
                 if !address.ip().is_loopback() {
                     return Err(ServerError::NonLoopback);
                 }
@@ -161,7 +161,7 @@ impl Server {
                         Err(error) if matches!(error.kind(), io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset | io::ErrorKind::Interrupted) => continue,
                         Err(error) => {
                             slots.close();
-                            break (Instant::now(), Err(ServerError::Accept(error.kind())));
+                            break (Instant::now(), Err(ServerError::Listener(error.kind())));
                         }
                     }
                 }

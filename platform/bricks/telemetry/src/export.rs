@@ -27,13 +27,13 @@ use tokio::{
 };
 use x509_parser::parse_x509_certificate;
 
-use crate::{TELEMETRY_TARGET, Telemetry};
+use crate::{Providers, TELEMETRY_TARGET, Telemetry};
 
 #[derive(Debug)]
 pub enum ExportError {
     Endpoint,
     Trust,
-    Client,
+    Initialization,
 }
 
 impl Telemetry {
@@ -45,7 +45,7 @@ impl Telemetry {
         runtime: &Handle,
     ) -> Result<Self, ExportError> {
         let origin = collector_origin(endpoint)?;
-        let client = Collector {
+        let client = CollectorClient {
             runtime: runtime.clone(),
             client: Client::builder()
                 .https_only(true)
@@ -54,7 +54,7 @@ impl Telemetry {
                 .no_proxy()
                 .timeout(timeout)
                 .build()
-                .map_err(|_| ExportError::Client)?,
+                .map_err(|_| ExportError::Initialization)?,
         };
         let span_exporter = configure_http_exporter(
             SpanExporter::builder().with_http(),
@@ -63,7 +63,7 @@ impl Telemetry {
             timeout,
         )
         .build()
-        .map_err(|_| ExportError::Client)?;
+        .map_err(|_| ExportError::Initialization)?;
         let metric_exporter = configure_http_exporter(
             MetricExporter::builder().with_http(),
             format!("{origin}/v1/metrics"),
@@ -72,7 +72,7 @@ impl Telemetry {
         )
         .with_temporality(Temporality::Cumulative)
         .build()
-        .map_err(|_| ExportError::Client)?;
+        .map_err(|_| ExportError::Initialization)?;
 
         let resource = Resource::builder_empty().with_service_name(service).build();
         let batch = BatchConfigBuilder::default()
@@ -95,19 +95,15 @@ impl Telemetry {
             .build();
         Ok(Self {
             service,
-            traces,
-            metrics: Some(metrics),
+            providers: Providers::Otlp { traces, metrics },
         })
     }
 
     pub async fn shutdown(self, deadline: Instant) {
-        let Self {
-            service,
-            traces,
-            metrics: Some(metrics),
-        } = self
-        else {
-            return;
+        let Self { service, providers } = self;
+        let (traces, metrics) = match providers {
+            Providers::Local(_) => return,
+            Providers::Otlp { traces, metrics } => (traces, metrics),
         };
         let traces_shutdown = spawn_blocking(move || {
             traces.shutdown_with_timeout(deadline.saturating_duration_since(Instant::now()))
@@ -134,7 +130,7 @@ impl Telemetry {
 fn configure_http_exporter<B: WithExportConfig + WithHttpConfig>(
     builder: B,
     endpoint: String,
-    client: Collector,
+    client: CollectorClient,
     timeout: Duration,
 ) -> B {
     builder
@@ -157,7 +153,7 @@ fn collector_origin(endpoint: &str) -> Result<String, ExportError> {
         return Err(ExportError::Endpoint);
     }
     let url = Url::parse(endpoint).map_err(|_| ExportError::Endpoint)?;
-    if !url.has_host() || url.port() == Some(0) {
+    if url.port() == Some(0) {
         return Err(ExportError::Endpoint);
     }
     Ok(url.origin().ascii_serialization())
@@ -191,20 +187,20 @@ fn collector_tls_config(ca: &[u8]) -> Result<ClientConfig, ExportError> {
     Ok(
         ClientConfig::builder_with_provider(aws_lc_rs::default_provider().into())
             .with_protocol_versions(&[&TLS13])
-            .map_err(|_| ExportError::Client)?
+            .map_err(|_| ExportError::Initialization)?
             .with_root_certificates(roots)
             .with_no_client_auth(),
     )
 }
 
 #[derive(Clone, Debug)]
-struct Collector {
+struct CollectorClient {
     runtime: Handle,
     client: Client,
 }
 
 #[async_trait::async_trait]
-impl HttpClient for Collector {
+impl HttpClient for CollectorClient {
     async fn send_bytes(&self, mut request: Request<Bytes>) -> Result<Response<Bytes>, HttpError> {
         request.headers_mut().clear();
         request.headers_mut().insert(
@@ -215,5 +211,28 @@ impl HttpClient for Collector {
         self.runtime
             .spawn(async move { client.send_bytes(request).await })
             .await?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collector_origin_requires_a_host_and_a_usable_port() {
+        for endpoint in ["https://", "https://:4318", "https://example.test:0"] {
+            assert!(matches!(
+                collector_origin(endpoint),
+                Err(ExportError::Endpoint)
+            ));
+        }
+        assert_eq!(
+            collector_origin("https://EXAMPLE.test:443/").unwrap(),
+            "https://example.test",
+        );
+        assert_eq!(
+            collector_origin("https://[::1]:4318").unwrap(),
+            "https://[::1]:4318",
+        );
     }
 }

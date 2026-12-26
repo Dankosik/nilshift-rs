@@ -17,6 +17,8 @@ Send exactly one `Content-Type` of `application/json` with an optional UTF-8 cha
 - Once a finite response is ready, the connection owns its write deadline through flush. The application slot can serve another request. A stalled transfer ends by closing the socket. Streaming and work that must outlive a disconnected caller need separate lifetime rules.
 - After flush, idle time runs until the next socket read delivers bytes. That read starts one header deadline. Additional fragments never extend it. Hyper can already hold a partial pipelined header from the previous read in its private buffer. In that case the idle budget still bounds the wait for more bytes, followed by at most one header budget. A complete buffered request can proceed immediately.
 
+The web brick disables Hyper's header timer because it starts when Hyper first polls for a request head, which can happen before a keep-alive read delivers bytes.
+
 Tokio polls the handler before its timeout timer. A handler can finish in a poll that runs past the deadline, so the gate accepts a normal reply only if the clock is still strictly before the deadline. A caught panic takes precedence and yields 500.
 
 When a phase change and the old timer are both ready, the deadline watcher processes the change first. When the current phase expires, the watcher takes priority over polling the connection again.

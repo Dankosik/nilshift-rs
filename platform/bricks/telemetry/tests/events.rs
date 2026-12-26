@@ -51,16 +51,23 @@ fn lifecycle_reports_only_selected_process_facts() {
     tracing::error!(target: "dependency", %cause);
     telemetry::startup_failed("example", "invalid_config", Some("server.port"));
     telemetry::started("example", 8080);
-    telemetry::stopped("example", "drained");
+    telemetry::stopped("example", "drained", None);
+    let listener_error = io::Error::new(io::ErrorKind::PermissionDenied, "private-listener");
+    telemetry::stopped("example", "accept_failed", Some(listener_error.kind()));
     let events = log.events();
-    assert_eq!(events.len(), 3);
+    assert_eq!(events.len(), 4);
     assert!(events.iter().all(|e| e["fields"]["service"] == "example"));
     assert_eq!(events[0]["level"], "ERROR");
     assert_eq!(events[0]["fields"]["class"], "invalid_config");
     assert_eq!(events[0]["fields"]["field"], "server.port");
     assert_eq!(events[1]["fields"]["port"], 8080);
     assert_eq!(events[2]["fields"]["outcome"], "drained");
-    assert!(!format!("{events:?}").contains("private-path"));
+    assert!(events[2]["fields"].get("io_error_kind").is_none());
+    assert_eq!(events[3]["level"], "INFO");
+    assert_eq!(events[3]["fields"]["event"], "stopped");
+    assert_eq!(events[3]["fields"]["outcome"], "accept_failed");
+    assert_eq!(events[3]["fields"]["io_error_kind"], "PermissionDenied");
+    assert!(!format!("{events:?}").contains("private-"));
 }
 
 const PARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
@@ -151,6 +158,7 @@ async fn malformed_and_ambiguous_parents_start_independent_traces() {
         "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01",
         "00-4bf92f3577b34da6a3ce929d0e0e4736-f-01",
         "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-0A",
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-+1",
         "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-",
         PARENT,
     ] {
@@ -169,7 +177,24 @@ async fn malformed_and_ambiguous_parents_start_independent_traces() {
         assert_ne!(id, "00000000000000000000000000000000");
         ids.insert(id);
     }
-    assert_eq!(ids.len(), 5);
+    assert_eq!(ids.len(), 6);
+}
+
+#[tokio::test]
+async fn future_traceparent_version_accepts_an_extension() {
+    let log = Log::default();
+    let _capture = log.capture();
+    let parent = " 01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-EXTRA+ ";
+    app().oneshot(request(Some(parent))).await.unwrap();
+
+    let events = log.events();
+    assert_eq!(events.len(), 2);
+    for event in events {
+        assert_eq!(
+            event["spans"][0]["trace_id"],
+            "4bf92f3577b34da6a3ce929d0e0e4736"
+        );
+    }
 }
 
 #[tokio::test]

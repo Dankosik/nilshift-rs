@@ -75,7 +75,7 @@ mod tests {
         let subscriber = crate::subscriber(move || LineWriter(Some(sender.clone())));
         tracing::subscriber::with_default(subscriber, || {
             tracing::info!(target: "service", message = "x".repeat(4096));
-            crate::stopped("example", "drained");
+            crate::stopped("example", "drained", None);
         });
         let line = receiver.try_recv().unwrap();
         let event: serde_json::Value = serde_json::from_slice(&line).unwrap();

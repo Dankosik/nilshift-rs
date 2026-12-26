@@ -6,7 +6,11 @@ One dedicated thread writes JSON lines to stderr. Producers never wait for the s
 
 After emitting the final event, the runner calls `Diagnostics::shutdown` with the absolute cleanup deadline. The global subscriber holds a weak reference to the sender so the worker can drain the queue and exit once `Diagnostics` and all active writers release their strong references.
 
-The runner reserves the last 10% of available cleanup time, up to 20 ms, for local logs. Failures before runtime cleanup begins allow up to 100 ms for diagnostics. A blocked write can outlive that wait. Process exit ends the worker and any remaining lines can be lost.
+The cleanup budget starts when the server returns. Without a shutdown signal, the runner has up to `cleanup_ms`. After a signal, the earlier of two deadlines applies: the end of that cleanup budget or `withdraw_ms + drain_ms + cleanup_ms` from the signal. Time spent beyond the drain deadline reduces the remaining cleanup time.
+
+The runner reserves the last 10% of the remaining time, up to 20 ms, for local logs. Failures before runtime cleanup begins allow up to 100 ms for diagnostics after the failure event. A blocked write can outlive that wait. Process exit ends the worker and any remaining lines can be lost.
+
+The `stopped` event keeps the outcome `accept_failed` for terminal listener errors, including a failed loopback address lookup. Only this outcome includes `io_error_kind`. Its value is the Rust debug name of the I/O error category and can change with the toolchain. Use `outcome` for stable queries.
 
 Use fixed service names, outcome codes and route templates. Before configuration loads, `startup_failed` accepts a stable failure class and an optional known field name. Never pass an input value, path, parser message or panic payload. The subscriber accepts only the `telemetry` and `service` targets. Service authors own every field and message they emit, including fields on nested spans. Use native events such as `tracing::info!(target: "service", outcome = "accepted")`. The formatter does no content scrubbing.
 

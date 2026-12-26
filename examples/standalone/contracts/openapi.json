@@ -1,0 +1,280 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "Standalone API",
+    "version": "1.0.0",
+    "description": "Stateless integer doubling. Repeating a calculation has no side effects.",
+    "license": {
+      "name": "MIT",
+      "url": "https://opensource.org/license/mit/"
+    }
+  },
+  "servers": [
+    {
+      "url": "http://127.0.0.1:8082",
+      "description": "Loopback development example"
+    }
+  ],
+  "paths": {
+    "/v1/double": {
+      "post": {
+        "operationId": "double",
+        "summary": "Double one signed 32-bit integer",
+        "description": "Send one JSON object with one required integer token. Reject duplicate or unknown members, decimal or exponential notation, other JSON shapes and trailing documents. Accept application/json with an optional UTF-8 charset and no Content-Encoding. The deployment sets a byte limit. Use the error status and code for handling, and the title for display.",
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DoubleRequest"
+              },
+              "example": {
+                "value": 2147483647
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The exact mathematical result",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/NoStore"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DoubleResponse"
+                },
+                "example": {
+                  "result": 4294967294
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed JSON or invalid input",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/NoStore"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "status": 400,
+                  "code": "invalid_request",
+                  "title": "Malformed JSON or invalid input"
+                }
+              }
+            }
+          },
+          "405": {
+            "description": "The method is not allowed",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/NoStore"
+              },
+              "Allow": {
+                "required": true,
+                "description": "Permitted methods",
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "POST"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "status": 405,
+                  "code": "method_not_allowed",
+                  "title": "The method is not allowed"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "The client did not finish sending the body in time",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/NoStore"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "status": 408,
+                  "code": "request_timeout",
+                  "title": "The client did not finish sending the body in time"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "The request body exceeds the configured limit",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/NoStore"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "status": 413,
+                  "code": "too_large",
+                  "title": "The request body exceeds the configured limit"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "An accepted JSON media type is required, with no content encoding",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/NoStore"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "status": 415,
+                  "code": "unsupported_media_type",
+                  "title": "An accepted JSON media type is required, with no content encoding"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal service error",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/NoStore"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "status": 500,
+                  "code": "internal",
+                  "title": "Internal service error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The service cannot accept or complete this calculation within its budget",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/NoStore"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "status": 503,
+                  "code": "unavailable",
+                  "title": "The service cannot accept or complete this calculation within its budget"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "headers": {
+      "NoStore": {
+        "description": "Do not store the response.",
+        "required": true,
+        "schema": {
+          "type": "string",
+          "enum": [
+            "no-store"
+          ]
+        }
+      }
+    },
+    "schemas": {
+      "DoubleRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "value"
+        ],
+        "properties": {
+          "value": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": -2147483648,
+            "maximum": 2147483647
+          }
+        }
+      },
+      "DoubleResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "result"
+        ],
+        "properties": {
+          "result": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": -4294967296,
+            "maximum": 4294967294
+          }
+        }
+      },
+      "Problem": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "status",
+          "code",
+          "title"
+        ],
+        "properties": {
+          "status": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "code": {
+            "type": "string",
+            "minLength": 1
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    }
+  }
+}

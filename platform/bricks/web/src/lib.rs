@@ -1,0 +1,137 @@
+use std::error::Error;
+
+use axum::{
+    Router,
+    body::to_bytes,
+    extract::{FromRequest, Request},
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use http_body_util::LengthLimitError;
+use serde::{Serialize, de::DeserializeOwned};
+use serde_json::json;
+
+#[derive(Clone, Copy)]
+pub struct BodyLimit(pub usize);
+
+pub struct Json<T>(pub T);
+
+pub enum Problem {
+    InvalidRequest,
+    NotFound,
+    MethodNotAllowed,
+    TooLarge,
+    UnsupportedMediaType,
+    Internal,
+}
+
+pub fn with_fallbacks(router: Router) -> Router {
+    router
+        .fallback(|| async { Problem::NotFound })
+        .method_not_allowed_fallback(|| async { Problem::MethodNotAllowed })
+}
+
+impl IntoResponse for Problem {
+    fn into_response(self) -> Response {
+        let (status, code) = match self {
+            Self::InvalidRequest => (StatusCode::BAD_REQUEST, "invalid_request"),
+            Self::NotFound => (StatusCode::NOT_FOUND, "not_found"),
+            Self::MethodNotAllowed => (StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed"),
+            Self::TooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "too_large"),
+            Self::UnsupportedMediaType => {
+                (StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type")
+            }
+            Self::Internal => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
+        };
+        let body = json!({
+            "status": status.as_u16(),
+            "code": code,
+            "title": status.canonical_reason().unwrap_or("Request failed")
+        });
+        (
+            status,
+            [
+                (header::CONTENT_TYPE, "application/problem+json"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            body.to_string(),
+        )
+            .into_response()
+    }
+}
+
+impl<T: Serialize> IntoResponse for Json<T> {
+    fn into_response(self) -> Response {
+        let Ok(body) = serde_json::to_vec(&self.0) else {
+            return Problem::Internal.into_response();
+        };
+        (
+            [
+                (header::CONTENT_TYPE, "application/json"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            body,
+        )
+            .into_response()
+    }
+}
+
+impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for Json<T> {
+    type Rejection = Problem;
+
+    async fn from_request(request: Request, _: &S) -> Result<Self, Problem> {
+        let headers = request.headers();
+        if !is_json(headers) {
+            return Err(Problem::UnsupportedMediaType);
+        }
+        let &BodyLimit(limit) = request.extensions().get().ok_or(Problem::Internal)?;
+        if let Some(length) = headers.get(header::CONTENT_LENGTH) {
+            let length = length
+                .to_str()
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .ok_or(Problem::InvalidRequest)?;
+            if length > limit as u64 {
+                return Err(Problem::TooLarge);
+            }
+        }
+        let bytes = to_bytes(request.into_body(), limit)
+            .await
+            .map_err(|error| {
+                if error.source().is_some_and(|e| e.is::<LengthLimitError>()) {
+                    Problem::TooLarge
+                } else {
+                    Problem::InvalidRequest
+                }
+            })?;
+        if !bytes.trim_ascii_start().starts_with(b"{") {
+            return Err(Problem::InvalidRequest);
+        }
+        serde_json::from_slice(&bytes)
+            .map(Self)
+            .map_err(|_| Problem::InvalidRequest)
+    }
+}
+
+fn is_json(headers: &HeaderMap) -> bool {
+    let mut types = headers.get_all(header::CONTENT_TYPE).iter();
+    let Some(value) = types.next() else {
+        return false;
+    };
+    if types.next().is_some() || headers.contains_key(header::CONTENT_ENCODING) {
+        return false;
+    }
+    let Some(media) = value
+        .to_str()
+        .ok()
+        .and_then(|v| v.parse::<mime::Mime>().ok())
+    else {
+        return false;
+    };
+    let mut params = media.params();
+    media.essence_str() == "application/json"
+        && params
+            .next()
+            .is_none_or(|pair| pair == (mime::CHARSET, mime::UTF_8))
+        && params.next().is_none()
+}

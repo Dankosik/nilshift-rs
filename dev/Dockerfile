@@ -3,6 +3,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends cmake make g++ 
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY probes ./probes
+COPY platform ./platform
+COPY examples ./examples
 RUN cargo fetch --locked
 ARG PACKAGE=probe-producer
 RUN --network=none cargo build --frozen --release -p "$PACKAGE" && cp "target/release/$PACKAGE" /probe

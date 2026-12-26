@@ -1,5 +1,13 @@
 *
 !Cargo.toml
 !Cargo.lock
-!probes/
-!probes/**
+!probes/*/Cargo.toml
+!probes/*/src/*.rs
+!probes/migrate/build.rs
+!probes/migrate/src/*.sql
+!probes/migrate/migrations/*.sql
+!probes/http/openapi.json
+!platform/bricks/*/Cargo.toml
+!platform/bricks/*/src/*.rs
+!examples/*/Cargo.toml
+!examples/*/src/*.rs

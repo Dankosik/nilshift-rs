@@ -349,7 +349,9 @@ class ProcessTests(unittest.TestCase):
             )
             config.write_text(broken)
             rejected(self.https, "invalid_identity", *args)
-            rejected(self.standalone, "unsupported_feature", *args)
+            self.assertEqual(
+                rejected(self.standalone, "unsupported_feature", *args), "transport.mode"
+            )
             config.write_text(settings(port=port))
             rejected(self.standalone, "bind_failed", *args)
         config.write_text(invalid)
@@ -454,6 +456,7 @@ class ProcessTests(unittest.TestCase):
             self.assertEqual(sock.recv(1), b"")
         for media, length, status, code in (
             ("text/plain", 5, 415, "unsupported_media_type"),
+            ("text/plain", 65, 415, "unsupported_media_type"),
             ("application/json", 65, 413, "too_large"),
             ("application/json", 5, 408, "request_timeout"),
         ):

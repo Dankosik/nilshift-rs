@@ -1,6 +1,10 @@
 # HTTP diagnostics
 
-The process calls `install()` once. It writes JSON lines directly to stderr. Keep that stream drained. There is no local worker or shutdown queue. A second installation fails. Tests can use `subscriber(writer)` under a scoped tracing dispatcher.
+The process calls `install()` once and keeps the returned `Diagnostics` until the last event. A second installation fails. Tests can use `subscriber(writer)` under a scoped tracing dispatcher.
+
+One dedicated thread writes JSON lines to stderr. Producers never wait for the sink. The queue holds 256 lines of up to 4 KiB each. Larger events and arrivals at a full queue are dropped whole. Keep stderr drained to retain diagnostics, including startup and shutdown events. A write failure never changes the HTTP response or process outcome.
+
+After emitting the final event, the runner calls `Diagnostics::shutdown` with the absolute cleanup deadline. It reserves the last 10% of available cleanup time, up to 20 ms, for local logs. Failures before runtime cleanup begins allow up to 100 ms for diagnostics. A blocked write can outlive that wait. Process exit ends the worker and any remaining lines can be lost.
 
 Use fixed service names, outcome codes and route templates. Before configuration loads, `startup_failed` accepts a stable failure class and an optional known field name. Never pass an input value, path, parser message or panic payload. The subscriber accepts only the `telemetry` and `service` targets. Service authors own every field and message they emit, including fields on nested spans. Use native events such as `tracing::info!(target: "service", outcome = "accepted")`. The formatter does no content scrubbing.
 
@@ -25,4 +29,4 @@ Provide an HTTPS origin and a PEM bundle of current CA certificates up to 64 KiB
 
 The batch processor queues 256 spans, exports up to 64 at once and drops excess spans. Metrics aggregate separately. The duration histogram records seconds through response creation. The failure counter includes 4xx and 5xx responses, with `outcome=admission_rejected` for capacity and withdrawal refusals. Each send has a timeout and no OTLP retries. Loss or delay at the collector leaves admission and readiness unchanged.
 
-Both SDK shutdown calls run on blocking threads. The runner waits until the shared cleanup deadline and gives the runtime only the remaining time. An incomplete shutdown can lose observations and emits `export_shutdown_incomplete`. A clean shutdown cannot prove delivery.
+Both SDK shutdown calls run concurrently on blocking threads. They share the time before the local log reserve with runtime shutdown. An incomplete shutdown can lose observations and emits `export_shutdown_incomplete`. A clean shutdown cannot prove delivery.

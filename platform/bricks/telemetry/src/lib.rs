@@ -1,4 +1,4 @@
-use std::{collections::HashMap, io, time::Instant};
+use std::{collections::HashMap, time::Instant};
 
 use axum::{
     Router,
@@ -18,13 +18,15 @@ use opentelemetry_sdk::{
     propagation::TraceContextPropagator,
     trace::{Sampler, SdkTracerProvider},
 };
-use tracing::{Instrument, Subscriber, error, info, info_span, subscriber::SetGlobalDefaultError};
+use tracing::{Instrument, Subscriber, error, info, info_span};
 use tracing_subscriber::{filter::filter_fn, fmt, layer::SubscriberExt};
 
 #[cfg(feature = "otlp")]
 mod export;
 #[cfg(feature = "otlp")]
 pub use export::ExportError;
+mod stderr;
+pub use stderr::{Diagnostics, install};
 
 pub fn subscriber(
     writer: impl for<'a> fmt::MakeWriter<'a> + Send + Sync + 'static,
@@ -40,10 +42,6 @@ pub fn subscriber(
                 .with_writer(writer)
                 .log_internal_errors(false),
         )
-}
-
-pub fn install() -> Result<(), SetGlobalDefaultError> {
-    tracing::subscriber::set_global_default(subscriber(io::stderr))
 }
 
 pub fn startup_failed(service: &'static str, class: &'static str, field: Option<&'static str>) {

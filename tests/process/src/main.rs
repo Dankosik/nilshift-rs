@@ -32,7 +32,9 @@ async fn panic_in_handler() {
 }
 
 async fn non_cooperative() {
-    let (_sender, receiver) = std::sync::mpsc::channel::<()>();
-    println!("blocked");
-    let _ = receiver.recv_timeout(Duration::from_secs(30));
+    tokio::task::block_in_place(|| {
+        let (_sender, receiver) = std::sync::mpsc::channel::<()>();
+        println!("blocked");
+        let _ = receiver.recv_timeout(Duration::from_secs(30));
+    });
 }

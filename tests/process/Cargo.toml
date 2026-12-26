@@ -10,3 +10,4 @@ workspace = true
 [dependencies]
 axum.workspace = true
 http-api = { path = "../../platform/assembly/http-api" }
+tokio.workspace = true

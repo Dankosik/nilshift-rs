@@ -12,3 +12,5 @@ The HTTP assembly supplies validated limits, a transport and a ready Axum router
 ## Shutdown
 
 `Server::serve` takes a bound listener and a future yielding the signal's Tokio instant. Resolving it closes admission, including on existing connections. During withdrawal, GET /livez remains available and GET /readyz returns 503. At the end of withdrawal the server drops the listener, cancels incomplete TLS handshakes and requests graceful HTTP shutdown. All connections share one drain deadline measured from the signal plus withdrawal and drain. On `DrainTimeout` the process must report failure. Dropping the connection tasks requests cancellation and cannot interrupt arbitrary synchronous work.
+
+Signals and deadlines require a runnable Tokio runtime. Keep blocking work off its worker threads. The drain timeout test runs with two workers and deliberately stalls one connection inside `block_in_place`. This lets Tokio hand off scheduling while the handler stays blocked past the deadline. The test does not cover a fully blocked runtime.

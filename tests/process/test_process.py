@@ -1,5 +1,7 @@
 import http.client as http
 import json
+import os
+import select
 import shutil
 import signal
 import socket
@@ -147,8 +149,8 @@ class ProcessTests(unittest.TestCase):
         cls.fixture = build(cls.root / "fixture", "process-fixture")
         cls.trust = identity(cls.root)
 
-    def start(
-        self, binary: Path, *, port: int = 0, request_ms: int = 1500, connections: int = 8
+    def launch(
+        self, binary: Path, *, stderr: int, port: int = 0, request_ms: int = 1500, connections: int = 8
     ) -> None:
         self.budget = (WITHDRAW_MS + request_ms + WRITE_MS + CLEANUP_MS) / 1000
         config = settings(
@@ -156,16 +158,24 @@ class ProcessTests(unittest.TestCase):
         )
         (self.root / "service.toml").write_text(config)
         self.out = self.root / "stdout"
-        self.err = self.root / "stderr"
-        with self.out.open("wb") as out, self.err.open("wb") as err:
+        with self.out.open("wb") as out:
             self.child = subprocess.Popen(
                 [binary, "--config", "service.toml"],
                 cwd=self.root,
                 stdout=out,
-                stderr=err,
+                stderr=stderr,
                 env={"TOKIO_WORKER_THREADS": "2"},
             )
         self.addCleanup(self.reap, self.child)
+
+    def start(
+        self, binary: Path, *, port: int = 0, request_ms: int = 1500, connections: int = 8
+    ) -> None:
+        self.err = self.root / "stderr"
+        with self.err.open("wb") as err:
+            self.launch(
+                binary, port=port, request_ms=request_ms, connections=connections, stderr=err.fileno()
+            )
         self.wait_for(self.err, b"\n")
         event = json.loads(self.err.read_bytes().splitlines()[0])["fields"]
         self.assertEqual(event["event"], "started")
@@ -237,6 +247,41 @@ class ProcessTests(unittest.TestCase):
             self.assertEqual(reply.read(), b"")
         else:
             self.problem(reply, status, "unavailable")
+
+    def stderr_pipe(self) -> tuple[int, int]:
+        reader, writer = os.pipe()
+        self.addCleanup(os.close, reader)
+        self.addCleanup(os.close, writer)
+        return reader, writer
+
+    def fill_pipe(self, writer: int) -> None:
+        os.set_blocking(writer, False)
+        with self.assertRaises(BlockingIOError):
+            while True:
+                os.write(writer, bytes(4096))
+        os.set_blocking(writer, True)
+
+    def test_full_stderr_does_not_block_startup_failure(self) -> None:
+        _, writer = self.stderr_pipe()
+        self.fill_pipe(writer)
+        result = subprocess.run([self.standalone], stderr=writer, timeout=WAIT, check=False)
+        self.assertEqual(result.returncode, 1)
+
+    def test_full_stderr_does_not_block_requests_or_exit(self) -> None:
+        reader, writer = self.stderr_pipe()
+        self.launch(self.standalone, request_ms=250, stderr=writer)
+        self.assertTrue(select.select([reader], [], [], WAIT)[0])
+        self.port = json.loads(os.read(reader, 4096))["fields"]["port"]
+        self.fill_pipe(writer)
+        client = self.connect()
+        sock = client.sock
+        for _ in range(512):
+            self.probe(client, "/livez")
+        self.assertIs(client.sock, sock)
+        start = self.terminate()
+        self.assertEqual(self.child.wait(timeout=self.budget + SCHEDULER_MARGIN), 0)
+        self.assertLessEqual(time.monotonic() - start, self.budget + SCHEDULER_MARGIN)
+        self.assert_listener_closed(self.port)
 
     def test_startup_rejects_bad_inputs_before_binding_and_reuses_port(self) -> None:
         def rejected(binary: Path, expected: str, *args: str) -> None:
@@ -453,6 +498,15 @@ class ProcessTests(unittest.TestCase):
         self.problem(client.getresponse(), 503, "unavailable")
         self.assertIs(client.sock, sock)
         self.assertEqual(sock.recv(1), b"")
+        self.finish(start)
+
+    def test_sigint_withdraws_readiness_and_drains(self) -> None:
+        self.start(self.standalone)
+        client = self.connect()
+        self.probe(client, "/readyz")
+        start = time.monotonic()
+        self.child.send_signal(signal.SIGINT)
+        self.await_readiness(client, 503)
         self.finish(start)
 
     def test_accepted_work_finishes_after_listener_closes_despite_second_signal(self) -> None:

@@ -4,6 +4,7 @@ use std::{
     panic,
     path::{Path, PathBuf},
     process::ExitCode,
+    time::Duration,
 };
 
 use axum::Router;
@@ -35,21 +36,11 @@ fn process<P>(
     router: impl FnOnce(P) -> Router,
 ) -> ExitCode {
     panic::set_hook(Box::new(move |_| telemetry::panicked(service)));
-    if telemetry::install().is_err() {
-        return ExitCode::FAILURE;
-    }
-    let Some(path) = config_path(env::args_os().skip(1)) else {
-        telemetry::startup_failed(service, "invalid_arguments", Some("--config"));
+    let Ok(diagnostics) = telemetry::install() else {
         return ExitCode::FAILURE;
     };
-    let settings = match load(&path) {
-        Ok(settings) => settings,
-        Err(error) => {
-            telemetry::startup_failed(service, error.class, Some(error.field));
-            return ExitCode::FAILURE;
-        }
-    };
-    match start(service, settings, router) {
+    let mut cleanup_deadline = None;
+    let exit = match start(service, load, router, &mut cleanup_deadline) {
         Ok(Ok(())) => {
             telemetry::stopped(service, "drained");
             ExitCode::SUCCESS
@@ -67,7 +58,10 @@ fn process<P>(
             telemetry::startup_failed(service, class, Some(field));
             ExitCode::FAILURE
         }
-    }
+    };
+    let end = cleanup_deadline.unwrap_or_else(|| Instant::now() + Duration::from_millis(100));
+    diagnostics.shutdown(end.into_std());
+    exit
 }
 
 fn config_path(mut args: impl Iterator<Item = OsString>) -> Option<PathBuf> {
@@ -79,9 +73,13 @@ fn config_path(mut args: impl Iterator<Item = OsString>) -> Option<PathBuf> {
 
 fn start<P>(
     service: &'static str,
-    settings: config::Config<P>,
+    load: fn(&Path) -> Result<config::Config<P>, config::Error>,
     router: impl FnOnce(P) -> Router,
+    cleanup_deadline: &mut Option<Instant>,
 ) -> Result<Result<(), ServerError>, StartupFailure> {
+    let path = config_path(env::args_os().skip(1))
+        .ok_or(StartupFailure("invalid_arguments", "--config"))?;
+    let settings = load(&path).map_err(|error| StartupFailure(error.class, error.field))?;
     let transport = transport(settings.transport)?;
     let config::Config {
         server,
@@ -126,7 +124,6 @@ fn start<P>(
             })?
         }
     };
-    let mut deadline = None;
     let outcome = runtime.block_on(async {
         let server_app = Server::new(router(product), transport, limits, |app| {
             telemetry.observe(app, |response| {
@@ -154,16 +151,20 @@ fn start<P>(
                 _ = interrupt.recv() => {}
             }
             let now = Instant::now();
-            deadline = Some(now + shutdown.withdraw + shutdown.drain + shutdown.cleanup);
+            *cleanup_deadline = Some(now + shutdown.withdraw + shutdown.drain + shutdown.cleanup);
             now
         };
         Ok(server_app.serve(listener, stop).await)
     });
-    let cleanup = Instant::now() + shutdown.cleanup;
-    let end = deadline.map_or(cleanup, |end| end.min(cleanup));
+    let now = Instant::now();
+    let cleanup = now + shutdown.cleanup;
+    let end = cleanup_deadline.map_or(cleanup, |end| end.min(cleanup));
+    *cleanup_deadline = Some(end);
+    let log_reserve = (end.saturating_duration_since(now) / 10).min(Duration::from_millis(20));
+    let runtime_end = end - log_reserve;
     #[cfg(feature = "otlp")]
-    runtime.block_on(telemetry.shutdown(end));
-    runtime.shutdown_timeout(end.saturating_duration_since(Instant::now()));
+    runtime.block_on(telemetry.shutdown(runtime_end));
+    runtime.shutdown_timeout(runtime_end.saturating_duration_since(Instant::now()));
     outcome
 }
 

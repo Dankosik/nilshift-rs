@@ -321,16 +321,17 @@ export_timeout_ms = {timeout}
 
     def test_startup_failures(self):
         (self.folder / "bad.pem").write_text("private-ca")
-        for args, field in [
-            ({"ca": "bad.pem"}, "telemetry.otlp.ca_file"),
-            ({"ca": "leaf.pem"}, "telemetry.otlp.ca_file"),
-            ({"endpoint": "http://127.0.0.1:4318"}, "telemetry.otlp.endpoint"),
-            ({"endpoint": "https:localhost"}, "telemetry.otlp.endpoint"),
-            ({"endpoint": "https://local\thost"}, "telemetry.otlp.endpoint"),
-            ({"endpoint": "https://private-token@localhost"}, "telemetry.otlp.endpoint"),
-            ({"endpoint": self.origin + "?private-query"}, "telemetry.otlp.endpoint"),
-            ({"slots": 2**63 - 1}, "server"),
-            ({"port": self.server.server_port}, "server.listen"),
+        for args, category, field in [
+            ({"ca": "private-missing.pem"}, "open_failed", "telemetry.otlp.ca_file"),
+            ({"ca": "bad.pem"}, "invalid_trust", "telemetry.otlp.ca_file"),
+            ({"ca": "leaf.pem"}, "invalid_trust", "telemetry.otlp.ca_file"),
+            ({"endpoint": "http://127.0.0.1:4318"}, "invalid_config", "telemetry.otlp.endpoint"),
+            ({"endpoint": "https:localhost"}, "invalid_config", "telemetry.otlp.endpoint"),
+            ({"endpoint": "https://local\thost"}, "invalid_config", "telemetry.otlp.endpoint"),
+            ({"endpoint": "https://private-token@localhost"}, "invalid_config", "telemetry.otlp.endpoint"),
+            ({"endpoint": self.origin + "?private-query"}, "invalid_config", "telemetry.otlp.endpoint"),
+            ({"slots": 2**63 - 1}, "invalid_config", "server"),
+            ({"port": self.server.server_port}, "bind_failed", "server.listen"),
         ]:
             with self.subTest(args=args):
                 result = subprocess.run(
@@ -341,6 +342,7 @@ export_timeout_ms = {timeout}
                 self.assertNotIn("private-", result.stderr)
                 fields = json.loads(result.stderr)["fields"]
                 self.assertEqual(fields["event"], "startup_failed")
+                self.assertEqual(fields["class"], category)
                 self.assertEqual(fields["field"], field)
         self.assertEqual(self.server.connections, [])
 

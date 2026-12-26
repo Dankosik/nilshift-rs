@@ -150,7 +150,14 @@ class ProcessTests(unittest.TestCase):
         cls.trust = identity(cls.root)
 
     def launch(
-        self, binary: Path, *, stderr: int, port: int = 0, request_ms: int = 1500, connections: int = 8
+        self,
+        binary: Path,
+        *,
+        stderr: int,
+        port: int = 0,
+        request_ms: int = 1500,
+        connections: int = 8,
+        launcher: tuple[str, ...] = (),
     ) -> None:
         self.budget = (WITHDRAW_MS + request_ms + WRITE_MS + CLEANUP_MS) / 1000
         config = settings(
@@ -160,7 +167,7 @@ class ProcessTests(unittest.TestCase):
         self.out = self.root / "stdout"
         with self.out.open("wb") as out:
             self.child = subprocess.Popen(
-                [binary, "--config", "service.toml"],
+                [*launcher, binary, "--config", "service.toml"],
                 cwd=self.root,
                 stdout=out,
                 stderr=stderr,
@@ -169,12 +176,23 @@ class ProcessTests(unittest.TestCase):
         self.addCleanup(self.reap, self.child)
 
     def start(
-        self, binary: Path, *, port: int = 0, request_ms: int = 1500, connections: int = 8
+        self,
+        binary: Path,
+        *,
+        port: int = 0,
+        request_ms: int = 1500,
+        connections: int = 8,
+        launcher: tuple[str, ...] = (),
     ) -> None:
         self.err = self.root / "stderr"
         with self.err.open("wb") as err:
             self.launch(
-                binary, port=port, request_ms=request_ms, connections=connections, stderr=err.fileno()
+                binary,
+                port=port,
+                request_ms=request_ms,
+                connections=connections,
+                stderr=err.fileno(),
+                launcher=launcher,
             )
         self.wait_for(self.err, b"\n")
         event = json.loads(self.err.read_bytes().splitlines()[0])["fields"]
@@ -213,6 +231,8 @@ class ProcessTests(unittest.TestCase):
         events = list(map(json.loads, logs.splitlines()))
         self.assertEqual(events[-1]["fields"]["event"], "stopped")
         self.assertEqual(events[-1]["fields"]["outcome"], outcome)
+        if outcome != "accept_failed":
+            self.assertNotIn("io_error_kind", events[-1]["fields"])
         self.assert_listener_closed(self.port)
         return events
 
@@ -283,8 +303,24 @@ class ProcessTests(unittest.TestCase):
         self.assertLessEqual(time.monotonic() - start, self.budget + SCHEDULER_MARGIN)
         self.assert_listener_closed(self.port)
 
+    def test_listener_failure_reports_io_category(self) -> None:
+        self.start(
+            self.standalone,
+            connections=32,
+            launcher=("/bin/sh", "-c", 'ulimit -n 32 && exec "$@"', "limited-server"),
+        )
+        start = time.monotonic()
+        for _ in range(32):
+            try:
+                self.connect()
+            except (ConnectionRefusedError, ConnectionResetError):
+                break
+        events = self.finish(start, outcome="accept_failed")
+        self.assertEqual(events[-1]["level"], "INFO")
+        self.assertEqual(events[-1]["fields"]["io_error_kind"], "TooManyOpenFiles")
+
     def test_startup_rejects_bad_inputs_before_binding_and_reuses_port(self) -> None:
-        def rejected(binary: Path, expected: str, *args: str) -> None:
+        def rejected(binary: Path, expected: str, *args: str) -> str:
             result = subprocess.run(
                 [binary, *args], cwd=self.root, capture_output=True, timeout=WAIT, check=False
             )
@@ -294,6 +330,7 @@ class ProcessTests(unittest.TestCase):
             fields = json.loads(result.stderr)["fields"]
             self.assertEqual(fields["event"], "startup_failed")
             self.assertEqual(fields["class"], expected)
+            return fields["field"]
 
         rejected(self.standalone, "invalid_arguments", "--config", "sensitive-input", "extra")
         (self.root / "bad.key").write_text("sensitive-broken-key")
@@ -305,6 +342,11 @@ class ProcessTests(unittest.TestCase):
             broken = settings(port=port, tls=True).replace("sensitive-server.key", "bad.key")
             config.write_text(invalid)
             rejected(self.standalone, "invalid_config", *args)
+            missing = settings(port=port, tls=True).replace("sensitive-server", "sensitive-missing")
+            config.write_text(missing)
+            self.assertEqual(
+                rejected(self.https, "open_failed", *args), "transport.certificate_file"
+            )
             config.write_text(broken)
             rejected(self.https, "invalid_identity", *args)
             rejected(self.standalone, "unsupported_feature", *args)

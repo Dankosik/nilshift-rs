@@ -22,16 +22,17 @@ pub(super) async fn serve(
     limits: Limits,
     mut drain_rx: watch::Receiver<()>,
 ) {
-    let (phase, phases) = watch::channel(Phase::Headers(Instant::now() + limits.header_timeout));
+    let (phase_tx, phase_rx) =
+        watch::channel(Phase::Headers(Instant::now() + limits.header_timeout));
     let stream = PhaseTrackingStream {
         stream,
-        phase: &phase,
+        phase_tx: &phase_tx,
         limits,
     };
     let service = service_fn(|request| async {
-        phase.send_replace(Phase::Processing);
+        phase_tx.send_replace(Phase::Processing);
         let response = app.clone().oneshot(request).await;
-        phase.send_replace(Phase::Writing(Instant::now() + limits.write_timeout));
+        phase_tx.send_replace(Phase::Writing(Instant::now() + limits.write_timeout));
         response
     });
     let connection = Builder::new()
@@ -48,7 +49,7 @@ pub(super) async fn serve(
     };
     tokio::select! {
         biased;
-        _ = watch_phase_deadlines(phases) => {}
+        _ = watch_phase_deadlines(phase_rx) => {}
         _ = serve => {}
     }
 }
@@ -63,19 +64,19 @@ enum Phase {
 
 struct PhaseTrackingStream<'a, T> {
     stream: T,
-    phase: &'a watch::Sender<Phase>,
+    phase_tx: &'a watch::Sender<Phase>,
     limits: Limits,
 }
 
-async fn watch_phase_deadlines(mut phases: watch::Receiver<Phase>) {
+async fn watch_phase_deadlines(mut phase_rx: watch::Receiver<Phase>) {
     loop {
-        let phase = *phases.borrow_and_update();
+        let phase = *phase_rx.borrow_and_update();
         let changed = match phase {
-            Phase::Processing => phases.changed().await,
+            Phase::Processing => phase_rx.changed().await,
             Phase::Headers(until) | Phase::Writing(until) | Phase::Idle(until) => {
                 tokio::select! {
                     biased;
-                    result = phases.changed() => result,
+                    result = phase_rx.changed() => result,
                     _ = sleep_until(until) => return,
                 }
             }
@@ -94,8 +95,8 @@ impl<T: AsyncRead + Unpin> AsyncRead for PhaseTrackingStream<'_, T> {
     ) -> Poll<io::Result<()>> {
         let start = buf.filled().len();
         let result = Pin::new(&mut self.stream).poll_read(cx, buf);
-        if buf.filled().len() > start && matches!(*self.phase.borrow(), Phase::Idle(_)) {
-            self.phase
+        if buf.filled().len() > start && matches!(*self.phase_tx.borrow(), Phase::Idle(_)) {
+            self.phase_tx
                 .send_replace(Phase::Headers(Instant::now() + self.limits.header_timeout));
         }
         result
@@ -113,8 +114,8 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for PhaseTrackingStream<'_, T> {
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let result = Pin::new(&mut self.stream).poll_flush(cx);
-        if result.is_ready() && matches!(*self.phase.borrow(), Phase::Writing(_)) {
-            self.phase
+        if result.is_ready() && matches!(*self.phase_tx.borrow(), Phase::Writing(_)) {
+            self.phase_tx
                 .send_replace(Phase::Idle(Instant::now() + self.limits.idle_timeout));
         }
         result

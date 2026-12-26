@@ -24,6 +24,10 @@ use tokio::{
 
 use crate::{BodyLimit, Limits, Problem};
 
+const LIVE_PATH: &str = "/livez";
+const READY_PATH: &str = "/readyz";
+const PROBE_METHOD: Method = Method::GET;
+
 #[derive(Clone, Copy)]
 struct AdmissionRejected;
 
@@ -38,12 +42,14 @@ pub(crate) async fn admit(
 ) -> Response {
     let body_ended = Arc::new(AtomicBool::new(request.body().is_end_stream()));
     let mut response = match request.uri().path() {
-        "/livez" | "/readyz" if request.method() != Method::GET => {
-            ([(header::ALLOW, "GET")], Problem::MethodNotAllowed).into_response()
-        }
-        "/livez" => ().into_response(),
-        "/readyz" if slots.try_acquire().is_ok() => ().into_response(),
-        "/readyz" => rejected(),
+        LIVE_PATH | READY_PATH if request.method() != PROBE_METHOD => (
+            [(header::ALLOW, PROBE_METHOD.as_str())],
+            Problem::MethodNotAllowed,
+        )
+            .into_response(),
+        LIVE_PATH => ().into_response(),
+        READY_PATH if slots.try_acquire().is_ok() => ().into_response(),
+        READY_PATH => rejected(),
         _ => match slots.try_acquire() {
             Err(_) => rejected(),
             Ok(_permit) => run_request(request, next, limits, &body_ended).await,
@@ -65,7 +71,7 @@ async fn run_request(
 ) -> Response {
     let deadline = Instant::now() + limits.request_timeout;
     let mut request = request.map(|body| {
-        Body::new(Upload {
+        Body::new(EndTrackingBody {
             body,
             body_ended: body_ended.clone(),
         })
@@ -94,12 +100,12 @@ fn rejected() -> Response {
     response
 }
 
-struct Upload {
+struct EndTrackingBody {
     body: Body,
     body_ended: Arc<AtomicBool>,
 }
 
-impl HttpBody for Upload {
+impl HttpBody for EndTrackingBody {
     type Data = Bytes;
     type Error = axum::Error;
 

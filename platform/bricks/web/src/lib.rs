@@ -88,30 +88,15 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for Json<T> {
     type Rejection = Problem;
 
     async fn from_request(request: Request, _: &S) -> Result<Self, Problem> {
-        let headers = request.headers();
-        if !has_supported_json_headers(headers) {
-            return Err(Problem::UnsupportedMediaType);
-        }
-        let &BodyLimit(limit) = request.extensions().get().ok_or(Problem::Internal)?;
-        if let Some(length) = headers.get(header::CONTENT_LENGTH) {
-            let length = length
-                .to_str()
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok())
-                .ok_or(Problem::InvalidRequest)?;
-            if length > limit as u64 {
-                return Err(Problem::TooLarge);
+        let BodyLimit(limit) = json_body_limit(&request)?;
+        let body = request.into_body();
+        let bytes = to_bytes(body, limit).await.map_err(|error| {
+            if error.source().is_some_and(|e| e.is::<LengthLimitError>()) {
+                Problem::TooLarge
+            } else {
+                Problem::InvalidRequest
             }
-        }
-        let bytes = to_bytes(request.into_body(), limit)
-            .await
-            .map_err(|error| {
-                if error.source().is_some_and(|e| e.is::<LengthLimitError>()) {
-                    Problem::TooLarge
-                } else {
-                    Problem::InvalidRequest
-                }
-            })?;
+        })?;
         if !bytes.trim_ascii_start().starts_with(b"{") {
             return Err(Problem::InvalidRequest);
         }
@@ -119,6 +104,25 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for Json<T> {
             .map(Self)
             .map_err(|_| Problem::InvalidRequest)
     }
+}
+
+fn json_body_limit(request: &Request) -> Result<BodyLimit, Problem> {
+    let headers = request.headers();
+    if !has_supported_json_headers(headers) {
+        return Err(Problem::UnsupportedMediaType);
+    }
+    let &BodyLimit(limit) = request.extensions().get().ok_or(Problem::Internal)?;
+    if let Some(length) = headers.get(header::CONTENT_LENGTH) {
+        let length = length
+            .to_str()
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .ok_or(Problem::InvalidRequest)?;
+        if length > limit as u64 {
+            return Err(Problem::TooLarge);
+        }
+    }
+    Ok(BodyLimit(limit))
 }
 
 fn has_supported_json_headers(headers: &HeaderMap) -> bool {

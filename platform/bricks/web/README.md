@@ -19,7 +19,7 @@ Send exactly one `Content-Type` of `application/json` with an optional UTF-8 cha
 
 The web brick disables Hyper's header timer because it starts when Hyper first polls for a request head, which can happen before a keep-alive read delivers bytes.
 
-Tokio polls the handler before its timeout timer. A handler can finish in a poll that runs past the deadline, so the gate accepts a normal reply only if the clock is still strictly before the deadline. A caught panic takes precedence and yields 500.
+Tokio polls the handler before its timeout timer. A handler can finish in a poll that runs past the deadline, so the gate accepts a normal reply only if the clock is still strictly before the deadline. A caught handler panic takes precedence and returns 500. Later requests can still observe changes the handler made to shared state. The product owns recovery of that state.
 
 When a phase change and the old timer are both ready, the deadline watcher processes the change first. When the current phase expires, the watcher takes priority over polling the connection again.
 

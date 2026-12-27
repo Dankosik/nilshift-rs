@@ -94,6 +94,8 @@ The TOML file passed to `--config` may contain up to 65,536 bytes (64 KiB), incl
 
 Startup decodes the TOML document structure first and then each settings table. This lets diagnostics identify the document or a specific section without exposing parser messages or input values.
 
+Startup reports `class=invalid_config` and `field=server` if `max_in_flight` exceeds `tokio::sync::Semaphore::MAX_PERMITS`, even when the value decodes successfully.
+
 ```toml
 [server]
 listen = "127.0.0.1:8082"

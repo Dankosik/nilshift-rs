@@ -4,11 +4,21 @@ The HTTP assembly supplies limits, a transport and a ready Axum router to `Serve
 
 The web brick installs the JSON limit, fallbacks and one admission gate. The observer wraps that gate and calls `web::was_admission_rejected` to distinguish a capacity or withdrawal refusal from a handler's own 503 or a request timeout. Product handlers own DTOs, domain rules and error codes. Use `Problem::Custom` for the shared problem format or return an ordinary Axum response.
 
+`Server::new` calls `with_fallbacks` to replace the supplied router's top-level fallback for unknown paths. For unsupported methods, it replaces the default fallback on each `MethodRouter` already registered with that router and preserves explicit method fallbacks.
+
 ## JSON requests and responses
 
 On input, `web::Json<T>` requires one JSON object within the byte limit, even for `Json<Value>`. Serde can decode a positional array into a named struct. Checking for an opening brace before deserialization keeps arrays outside the request contract. On output, `Json<T>` accepts any serializable value.
 
 Send exactly one `Content-Type` of `application/json` with an optional UTF-8 charset and omit `Content-Encoding`. The extractor rejects unsupported headers with 415 before reading the body. It trims spaces and tabs around the first semicolon because the MIME parser rejects a space before that delimiter or a tab after it.
+
+The standard runner supplies `web::BodyLimit`. If you call the router directly, for example in a test with `oneshot`, install the limit in bytes yourself.
+
+```rust
+router.layer(axum::Extension(web::BodyLimit(max_body_bytes)))
+```
+
+After validating `Content-Type` and `Content-Encoding`, the extractor looks up `BodyLimit` and returns 500 with code `internal` if it is missing. It then checks `Content-Length` when present and enforces the limit as it reads the body.
 
 ## Which deadline applies
 
@@ -26,5 +36,7 @@ When a phase change and the old timer are both ready, the deadline watcher proce
 ## Shutdown
 
 `Server::serve` takes a bound listener and a future yielding the signal's Tokio instant. Resolving it closes admission, including on existing connections. During withdrawal, GET /livez remains available and GET /readyz returns 503. At the end of withdrawal the server drops the listener, cancels incomplete TLS handshakes and requests graceful HTTP shutdown. All connections share one drain deadline measured from the signal plus withdrawal and drain. On `DrainTimeout` the process must report failure. Dropping the connection tasks requests cancellation and cannot interrupt arbitrary synchronous work.
+
+The accept loop owns the only watch sender and gives each connection a cloned receiver. After closing the listener, it drops the sender to wake TLS handshakes and HTTP connections waiting on `changed()`.
 
 Signals and deadlines require a runnable Tokio runtime. Keep blocking work off its worker threads. The drain timeout test runs with two workers and deliberately stalls one connection inside `block_in_place`. This lets Tokio hand off scheduling while the handler stays blocked past the deadline. The test does not cover a fully blocked runtime.

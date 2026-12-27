@@ -6,8 +6,7 @@ use opentelemetry_sdk::{
     Resource,
     trace::{Sampler, SdkTracerProvider},
 };
-use tracing::{Subscriber, error, info};
-use tracing_subscriber::{filter::filter_fn, fmt, layer::SubscriberExt};
+use tracing::{error, info};
 
 #[cfg(feature = "otlp")]
 mod export;
@@ -15,25 +14,9 @@ mod export;
 pub use export::ExportError;
 mod http;
 mod stderr;
-pub use stderr::{Diagnostics, install};
+pub use stderr::{Diagnostics, install, subscriber};
 
 const TELEMETRY_TARGET: &str = "telemetry";
-
-pub fn subscriber(
-    writer: impl for<'a> fmt::MakeWriter<'a> + Send + Sync + 'static,
-) -> impl Subscriber + Send + Sync {
-    tracing_subscriber::registry()
-        .with(filter_fn(|metadata| {
-            matches!(metadata.target(), TELEMETRY_TARGET | "service")
-        }))
-        .with(
-            fmt::layer()
-                .json()
-                .with_current_span(false)
-                .with_writer(writer)
-                .log_internal_errors(false),
-        )
-}
 
 pub fn startup_failed(service: &'static str, class: &'static str, field: Option<&'static str>) {
     error!(target: TELEMETRY_TARGET, service, class, field, event = "startup_failed");
@@ -50,7 +33,7 @@ pub fn panicked(service: &'static str) {
 pub enum StopOutcome {
     Drained,
     DrainTimeout,
-    AcceptFailed(ErrorKind),
+    ListenerFailed(ErrorKind),
     InvalidServer,
 }
 
@@ -58,7 +41,7 @@ pub fn stopped(service: &'static str, outcome: StopOutcome) {
     let (outcome, io_error_kind) = match outcome {
         StopOutcome::Drained => ("drained", None),
         StopOutcome::DrainTimeout => ("drain_timeout", None),
-        StopOutcome::AcceptFailed(kind) => ("accept_failed", Some(kind)),
+        StopOutcome::ListenerFailed(kind) => ("accept_failed", Some(kind)),
         StopOutcome::InvalidServer => ("invalid_server", None),
     };
     info!(

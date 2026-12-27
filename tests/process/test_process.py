@@ -332,14 +332,17 @@ class ProcessTests(unittest.TestCase):
             self.assertEqual(fields["class"], expected)
             return fields["field"]
 
-        rejected(self.standalone, "invalid_arguments", "--config", "sensitive-input", "extra")
-        (self.root / "bad.key").write_text("sensitive-broken-key")
+        self.assertEqual(
+            rejected(self.standalone, "invalid_arguments", "--config", "sensitive-input", "extra"),
+            "--config",
+        )
         args = ("--config", "sensitive-config.toml")
         config = self.root / args[1]
         with socket.create_server((HOST, 0)) as busy:
             port = busy.getsockname()[1]
             invalid = settings(port=port) + 'unknown = "sensitive-value"\n'
-            broken = settings(port=port, tls=True).replace("sensitive-server.key", "bad.key")
+            bad_key = self.root / "sensitive-bad.key"
+            broken = settings(port=port, tls=True).replace("sensitive-server.key", bad_key.name)
             config.write_text(invalid)
             rejected(self.standalone, "invalid_config", *args)
             missing = settings(port=port, tls=True).replace("sensitive-server", "sensitive-missing")
@@ -348,6 +351,10 @@ class ProcessTests(unittest.TestCase):
                 rejected(self.https, "open_failed", *args), "transport.certificate_file"
             )
             config.write_text(broken)
+            self.assertEqual(
+                rejected(self.https, "open_failed", *args), "transport.private_key_file"
+            )
+            bad_key.write_text("sensitive-broken-key")
             rejected(self.https, "invalid_identity", *args)
             self.assertEqual(
                 rejected(self.standalone, "unsupported_feature", *args), "transport.mode"

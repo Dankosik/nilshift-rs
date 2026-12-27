@@ -12,6 +12,7 @@ use std::{
 use serde::{Deserialize, Deserializer, de::DeserializeOwned};
 
 const CONFIG_BYTES: usize = 64 * 1024;
+const CONFIG_FILE_FIELD: &str = "file";
 
 pub struct Config<P> {
     pub server: Server,
@@ -112,13 +113,6 @@ impl Error {
             field,
         }
     }
-
-    fn file(class: &'static str) -> Self {
-        Self {
-            class,
-            field: "file",
-        }
-    }
 }
 
 impl fmt::Display for Error {
@@ -142,25 +136,30 @@ pub fn load_with_product<P: DeserializeOwned>(path: &Path) -> Result<Config<P>, 
     })
 }
 
-pub fn read_regular_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, Error> {
+pub fn read_regular_file(
+    path: &Path,
+    max_bytes: usize,
+    field: &'static str,
+) -> Result<Vec<u8>, Error> {
+    let failure = |class| Error { class, field };
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
         .open(path)
-        .map_err(|_| Error::file("open_failed"))?;
+        .map_err(|_| failure("open_failed"))?;
     if !file
         .metadata()
-        .map_err(|_| Error::file("stat_failed"))?
+        .map_err(|_| failure("stat_failed"))?
         .is_file()
     {
-        return Err(Error::file("not_regular"));
+        return Err(failure("not_regular"));
     }
     let mut bytes = Vec::new();
     file.take((max_bytes as u64).saturating_add(1))
         .read_to_end(&mut bytes)
-        .map_err(|_| Error::file("read_failed"))?;
+        .map_err(|_| failure("read_failed"))?;
     if bytes.len() > max_bytes {
-        return Err(Error::file("too_large"));
+        return Err(failure("too_large"));
     }
     Ok(bytes)
 }
@@ -185,8 +184,11 @@ fn load_config<P>(
     path: &Path,
     product: impl FnOnce(Option<toml::Table>) -> Result<P, Error>,
 ) -> Result<Config<P>, Error> {
-    let bytes = read_regular_file(path, CONFIG_BYTES)?;
-    let input = str::from_utf8(&bytes).map_err(|_| Error::file("invalid_utf8"))?;
+    let bytes = read_regular_file(path, CONFIG_BYTES, CONFIG_FILE_FIELD)?;
+    let input = str::from_utf8(&bytes).map_err(|_| Error {
+        class: "invalid_utf8",
+        field: CONFIG_FILE_FIELD,
+    })?;
     let Document {
         server,
         transport,

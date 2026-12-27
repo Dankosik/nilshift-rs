@@ -53,7 +53,10 @@ fn lifecycle_reports_only_selected_process_facts() {
     telemetry::startup_failed("example", "invalid_config", Some("server.port"));
     telemetry::started("example", 8080);
     let listener_error = io::Error::new(io::ErrorKind::PermissionDenied, "private-listener");
-    telemetry::stopped("example", StopOutcome::AcceptFailed(listener_error.kind()));
+    telemetry::stopped(
+        "example",
+        StopOutcome::ListenerFailed(listener_error.kind()),
+    );
     let events = log.events();
     assert_eq!(events.len(), 3);
     assert!(events.iter().all(|e| e["fields"]["service"] == "example"));

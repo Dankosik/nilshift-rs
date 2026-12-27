@@ -88,6 +88,8 @@ Use these local values in `services/preview/config/local.toml`. Pick operating l
 
 The configuration, TLS certificate chain, TLS private key and OTLP CA certificate must be regular files. Startup opens each file in nonblocking mode before checking its type, so it can reject a named pipe without waiting for a writer.
 
+Startup decodes the TOML document structure first and then each settings table. This lets diagnostics identify the document or a specific section without exposing parser messages or input values.
+
 ```toml
 [server]
 listen = "127.0.0.1:8082"

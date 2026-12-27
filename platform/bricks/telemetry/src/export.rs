@@ -158,7 +158,7 @@ fn collector_origin(endpoint: &str) -> Result<String, ExportError> {
     Ok(url.origin().ascii_serialization())
 }
 
-fn collector_tls_config(ca: &[u8]) -> Result<ClientConfig, ExportError> {
+fn collector_roots(ca: &[u8]) -> Result<RootCertStore, ExportError> {
     let mut roots = RootCertStore::empty();
     for section in <(SectionKind, Vec<u8>)>::pem_slice_iter(ca) {
         let Ok((SectionKind::Certificate, der)) = section else {
@@ -183,6 +183,11 @@ fn collector_tls_config(ca: &[u8]) -> Result<ClientConfig, ExportError> {
     if roots.is_empty() {
         return Err(ExportError::Trust);
     }
+    Ok(roots)
+}
+
+fn collector_tls_config(ca: &[u8]) -> Result<ClientConfig, ExportError> {
+    let roots = collector_roots(ca)?;
     Ok(
         ClientConfig::builder_with_provider(aws_lc_rs::default_provider().into())
             .with_protocol_versions(&[&TLS13])

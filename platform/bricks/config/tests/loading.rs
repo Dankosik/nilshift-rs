@@ -279,11 +279,20 @@ fn regular_file_limits_apply_to_configuration_and_binary_materials() {
         })
     ));
     with_file([0, 255], |path| {
-        assert_eq!(read_regular_file(path, 2).unwrap(), [0, 255]);
-        assert_eq!(read_regular_file(path, 1).unwrap_err().class, "too_large");
+        assert_eq!(read_regular_file(path, 2, "file").unwrap(), [0, 255]);
+        let error = read_regular_file(path, 1, "file").unwrap_err();
+        assert_eq!((error.class, error.field), ("too_large", "file"));
+        let error = read_regular_file(path, 1, "transport.private_key_file").unwrap_err();
+        assert_eq!(
+            (error.class, error.field),
+            ("too_large", "transport.private_key_file")
+        );
     });
     for path in [Path::new("/dev/null"), Path::new(".")] {
-        assert_eq!(read_regular_file(path, 1).unwrap_err().class, "not_regular");
+        assert_eq!(
+            read_regular_file(path, 1, "file").unwrap_err().class,
+            "not_regular"
+        );
     }
 }
 
@@ -300,7 +309,7 @@ fn a_fifo_with_no_writer_is_rejected_without_waiting_for_one() {
     );
     let (send, receive) = std::sync::mpsc::channel();
     let task = std::thread::spawn(move || {
-        send.send(read_regular_file(&fifo, 1)).unwrap();
+        send.send(read_regular_file(&fifo, 1, "file")).unwrap();
     });
     let result = receive
         .recv_timeout(Duration::from_secs(2))

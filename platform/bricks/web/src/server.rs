@@ -119,7 +119,7 @@ impl Server {
     pub async fn serve(
         self,
         listener: TcpListener,
-        shutdown: impl Future<Output = Instant>,
+        shutdown_signal_at: impl Future<Output = Instant>,
     ) -> Result<(), ServerError> {
         let Self {
             app,
@@ -142,9 +142,9 @@ impl Server {
         let (drain_tx, drain_rx) = watch::channel(());
         let mut connections = JoinSet::new();
         let mut withdraw = pin!(async {
-            let signal = shutdown.await;
+            let received_at = shutdown_signal_at.await;
             slots.close();
-            let deadline = signal + limits.withdraw;
+            let deadline = received_at + limits.withdraw;
             sleep_until(deadline).await;
             deadline
         });

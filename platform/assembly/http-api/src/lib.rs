@@ -19,6 +19,8 @@ use tokio::{
 };
 use web::{Limits, Server, ServerError, Transport};
 
+const CONFIG_FLAG: &str = "--config";
+
 pub fn run(service: &'static str, router: impl FnOnce() -> Router) -> ExitCode {
     process(service, config::load, |()| router())
 }
@@ -33,6 +35,12 @@ pub fn run_with_product<P: DeserializeOwned>(
 struct StartupFailure {
     class: &'static str,
     field: &'static str,
+}
+
+impl From<config::Error> for StartupFailure {
+    fn from(config::Error { class, field }: config::Error) -> Self {
+        Self { class, field }
+    }
 }
 
 struct RuntimeExit {
@@ -50,6 +58,30 @@ enum Outcome {
     Stopped(Result<(), ServerError>),
 }
 
+impl Outcome {
+    fn report(self, service: &'static str) -> ExitCode {
+        match self {
+            Self::Stopped(Ok(())) => {
+                telemetry::stopped(service, StopOutcome::Drained);
+                ExitCode::SUCCESS
+            }
+            Self::Stopped(Err(error)) => {
+                let outcome = match error {
+                    ServerError::DrainTimeout => StopOutcome::DrainTimeout,
+                    ServerError::Listener(kind) => StopOutcome::ListenerFailed(kind),
+                    ServerError::NonLoopback => StopOutcome::InvalidServer,
+                };
+                telemetry::stopped(service, outcome);
+                ExitCode::FAILURE
+            }
+            Self::StartupFailed(StartupFailure { class, field }) => {
+                telemetry::startup_failed(service, class, Some(field));
+                ExitCode::FAILURE
+            }
+        }
+    }
+}
+
 fn process<P>(
     service: &'static str,
     load: fn(&Path) -> Result<config::Config<P>, config::Error>,
@@ -59,30 +91,13 @@ fn process<P>(
     let Ok(diagnostics) = telemetry::install() else {
         return ExitCode::FAILURE;
     };
-    let (outcome, diagnostics_deadline) = match run_server(service, load, router) {
-        Ok(exit) => (exit.outcome, Some(exit.diagnostics_deadline)),
-        Err(error) => (Outcome::StartupFailed(error), None),
-    };
-    let exit = match outcome {
-        Outcome::Stopped(Ok(())) => {
-            telemetry::stopped(service, StopOutcome::Drained);
-            ExitCode::SUCCESS
-        }
-        Outcome::Stopped(Err(error)) => {
-            let outcome = match error {
-                ServerError::DrainTimeout => StopOutcome::DrainTimeout,
-                ServerError::Listener(kind) => StopOutcome::AcceptFailed(kind),
-                ServerError::NonLoopback => StopOutcome::InvalidServer,
-            };
-            telemetry::stopped(service, outcome);
-            ExitCode::FAILURE
-        }
-        Outcome::StartupFailed(StartupFailure { class, field }) => {
-            telemetry::startup_failed(service, class, Some(field));
-            ExitCode::FAILURE
+    let (exit, end) = match run_server(service, load, router) {
+        Ok(done) => (done.outcome.report(service), done.diagnostics_deadline),
+        Err(error) => {
+            let exit = Outcome::StartupFailed(error).report(service);
+            (exit, Instant::now() + Duration::from_millis(100))
         }
     };
-    let end = diagnostics_deadline.unwrap_or_else(|| Instant::now() + Duration::from_millis(100));
     diagnostics.shutdown(end.into_std());
     exit
 }
@@ -90,7 +105,7 @@ fn process<P>(
 fn config_path(mut args: impl Iterator<Item = OsString>) -> Option<PathBuf> {
     let flag = args.next()?;
     let path = args.next()?;
-    (flag == "--config" && !path.is_empty() && path != "--config" && args.next().is_none())
+    (flag == CONFIG_FLAG && !path.is_empty() && path != CONFIG_FLAG && args.next().is_none())
         .then(|| path.into())
 }
 
@@ -101,7 +116,7 @@ fn run_server<P>(
 ) -> Result<RuntimeExit, StartupFailure> {
     let path = config_path(env::args_os().skip(1)).ok_or(StartupFailure {
         class: "invalid_arguments",
-        field: "--config",
+        field: CONFIG_FLAG,
     })?;
     let config::Config {
         server,
@@ -109,7 +124,7 @@ fn run_server<P>(
         shutdown,
         otlp,
         product,
-    } = load(&path).map_err(|config::Error { class, field }| StartupFailure { class, field })?;
+    } = load(&path)?;
     let transport = configure_transport(profile)?;
     let (listen, limits) = server_settings(server, &shutdown);
     let runtime = Runtime::new().map_err(|_| StartupFailure {
@@ -145,16 +160,18 @@ fn run_server<P>(
             field: config::Server::LISTEN_FIELD,
         })?;
         telemetry::started(service, address.port());
-        let stop = async {
+        let shutdown_signal_at = async {
             tokio::select! {
                 _ = term.recv() => {}
                 _ = interrupt.recv() => {}
             }
-            let now = Instant::now();
-            shutdown_deadline = Some(now + shutdown.total_budget());
-            now
+            let received_at = Instant::now();
+            shutdown_deadline = Some(received_at + shutdown.total_budget());
+            received_at
         };
-        Ok(Outcome::Stopped(server_app.serve(listener, stop).await))
+        Ok(Outcome::Stopped(
+            server_app.serve(listener, shutdown_signal_at).await,
+        ))
     });
     let deadlines = cleanup_deadlines(Instant::now(), shutdown.cleanup, shutdown_deadline);
     #[cfg(feature = "otlp")]
@@ -206,18 +223,6 @@ fn cleanup_deadlines(
     }
 }
 
-#[cfg(any(feature = "tls", feature = "otlp"))]
-fn read_startup_pem(
-    path: &Path,
-    max_bytes: usize,
-    field: &'static str,
-) -> Result<Vec<u8>, StartupFailure> {
-    config::read_regular_file(path, max_bytes).map_err(|error| StartupFailure {
-        class: error.class,
-        field,
-    })
-}
-
 fn configure_telemetry(
     service: &'static str,
     profile: Option<config::Otlp>,
@@ -234,8 +239,11 @@ fn configure_telemetry(
         Some(otlp) => {
             use telemetry::ExportError;
             const MAX_CA_PEM_BYTES: usize = 64 * 1024;
-            let ca =
-                read_startup_pem(&otlp.ca_file, MAX_CA_PEM_BYTES, config::Otlp::CA_FILE_FIELD)?;
+            let ca = config::read_regular_file(
+                &otlp.ca_file,
+                MAX_CA_PEM_BYTES,
+                config::Otlp::CA_FILE_FIELD,
+            )?;
             telemetry::Telemetry::otlp(service, &otlp.endpoint, &ca, otlp.export_timeout, _handle)
                 .map_err(|error| match error {
                     ExportError::Endpoint => StartupFailure {
@@ -270,12 +278,12 @@ fn configure_transport(profile: config::Transport) -> Result<Transport, StartupF
             handshake_timeout,
         } => {
             const MAX_IDENTITY_PEM_BYTES: usize = 64 * 1024;
-            let chain = read_startup_pem(
+            let chain = config::read_regular_file(
                 &certificate_file,
                 MAX_IDENTITY_PEM_BYTES,
                 config::Transport::CERTIFICATE_FILE_FIELD,
             )?;
-            let key = read_startup_pem(
+            let key = config::read_regular_file(
                 &private_key_file,
                 MAX_IDENTITY_PEM_BYTES,
                 config::Transport::PRIVATE_KEY_FILE_FIELD,

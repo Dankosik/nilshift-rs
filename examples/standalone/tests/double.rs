@@ -2,7 +2,7 @@ use axum::{
     Extension, Router,
     body::{Body, to_bytes},
     http::{Request, header},
-    response::Response,
+    response::{IntoResponse, Response},
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -11,7 +11,7 @@ use tokio::{
     time::{Duration, timeout},
 };
 use tower::ServiceExt;
-use web::{BodyLimit, with_fallbacks};
+use web::{BodyLimit, Problem, with_fallbacks};
 
 fn app(limit: usize) -> Router {
     with_fallbacks(standalone::router()).layer(Extension(BodyLimit(limit)))
@@ -262,6 +262,41 @@ async fn openapi_operation_matches_the_mounted_router() {
     assert_eq!(Some(actual), ok.content["application/json"].example);
 }
 
+#[tokio::test]
+async fn openapi_errors_match_the_problem_responses() {
+    let spec: Value = serde_json::from_str(include_str!("../contracts/openapi.json")).unwrap();
+    let responses = &spec["paths"]["/v1/double"]["post"]["responses"];
+    for (status, problem) in [
+        (400, Problem::InvalidRequest),
+        (405, Problem::MethodNotAllowed),
+        (408, Problem::RequestTimeout),
+        (413, Problem::TooLarge),
+        (415, Problem::UnsupportedMediaType),
+        (500, Problem::Internal),
+        (503, Problem::Unavailable),
+    ] {
+        let actual = json_body(problem.into_response(), status, "application/problem+json").await;
+        let response = &responses[status.to_string()];
+        let media = &response["content"]["application/problem+json"];
+        assert_eq!(
+            media["example"]["status"], actual["status"],
+            "HTTP {status}"
+        );
+        assert_eq!(media["example"]["code"], actual["code"], "HTTP {status}");
+        assert_eq!(media["schema"]["$ref"], "#/components/schemas/Problem");
+        assert_eq!(
+            response["headers"]["Cache-Control"]["$ref"],
+            "#/components/headers/NoStore"
+        );
+    }
+    let no_store = &spec["components"]["headers"]["NoStore"];
+    assert_eq!(no_store["required"], true);
+    assert_eq!(no_store["schema"]["enum"], json!(["no-store"]));
+    let allow = &responses["405"]["headers"]["Allow"];
+    assert_eq!(allow["required"], true);
+    assert_eq!(allow["schema"]["enum"], json!(["POST"]));
+}
+
 #[test]
 fn openapi_documents_the_wire_ranges_and_problem_fields() {
     let spec: Value = serde_json::from_str(include_str!("../contracts/openapi.json")).unwrap();
@@ -293,36 +328,36 @@ async fn loopback_limits_chunked_uploads_and_rejects_headers_before_reading() {
         let _ = shutdown.await;
     });
     let client = async {
-        for (media, upload, status, body) in [
+        for (media, upload, status, expected) in [
             (
                 "application/json",
                 "Content-Length: 12\r\n\r\n{\"value\":5} ",
                 200,
-                r#"{"result":10}"#,
+                json!(10),
             ),
             (
                 "application/json",
                 "Transfer-Encoding: chunked\r\n\r\nb\r\n{\"value\":5}\r\n1\r\n \r\n0\r\n\r\n",
                 200,
-                r#"{"result":10}"#,
+                json!(10),
             ),
             (
                 "application/json",
                 "Transfer-Encoding: chunked\r\n\r\nb\r\n{\"value\":5}\r\n2\r\n  \r\n0\r\n\r\n",
                 413,
-                "too_large",
+                json!("too_large"),
             ),
             (
                 "application/json",
                 "Content-Length: 13\r\n\r\n",
                 413,
-                "too_large",
+                json!("too_large"),
             ),
             (
                 "text/plain",
                 "Content-Length: 12\r\n\r\n",
                 415,
-                "unsupported_media_type",
+                json!("unsupported_media_type"),
             ),
         ] {
             let mut socket = TcpStream::connect(addr).await.unwrap();
@@ -333,7 +368,13 @@ async fn loopback_limits_chunked_uploads_and_rejects_headers_before_reading() {
             let mut reply = String::new();
             socket.read_to_string(&mut reply).await.unwrap();
             assert!(reply.starts_with(&format!("HTTP/1.1 {status} ")), "{reply}");
-            assert!(reply.contains(body), "{reply}");
+            let (_, body) = reply.split_once("\r\n\r\n").unwrap();
+            let actual: Value = serde_json::from_str(body).unwrap();
+            if status == 200 {
+                assert_eq!(actual, json!({"result":expected}));
+            } else {
+                assert_eq!(actual["code"], expected);
+            }
         }
         stop.send(()).unwrap();
     };

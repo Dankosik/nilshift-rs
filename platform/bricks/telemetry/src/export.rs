@@ -304,6 +304,39 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn expired_shutdown_prevents_new_collector_connections_while_runtime_stays_alive() {
+        use axum::{Router, body::Body, routing::get};
+        use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
+        use tower::ServiceExt;
+
+        let mut ca = CertificateParams::default();
+        ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let pem = ca.self_signed(&KeyPair::generate().unwrap()).unwrap().pem();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("https://{}", listener.local_addr().unwrap());
+        let telemetry = Telemetry::otlp(
+            "test",
+            &origin,
+            pem.as_bytes(),
+            Duration::from_secs(1),
+            &Handle::current(),
+        )
+        .unwrap();
+        let app = telemetry.observe(Router::new().route("/", get(|| async { "ok" })), |_| false);
+        let response = app
+            .oneshot(Request::get("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        telemetry.shutdown(Instant::now()).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), listener.accept())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
     async fn expired_cleanup_is_distinct_from_a_transport_failure() {
         let tls = ClientConfig::builder_with_provider(aws_lc_rs::default_provider().into())
             .with_protocol_versions(&[&TLS13])

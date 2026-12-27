@@ -30,6 +30,7 @@ tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["fmt", "json"] }
 
 [dev-dependencies]
+rcgen = { workspace = true, features = ["aws_lc_rs", "pem"] }
 serde_json.workspace = true
 tokio.workspace = true
 tower = { workspace = true, features = ["util"] }

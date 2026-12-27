@@ -179,13 +179,18 @@ export_timeout_ms = {timeout}
             self.assertEqual(attributes(resource["resource"]), {"service.name": "standalone"})
         return spans, metrics
 
+    def assert_calculation(self, port):
+        status, body = request(port)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body), {"result": 10})
+
     def healthy(self, port):
-        self.assertEqual(request(port), (200, b'{"result":10}'))
+        self.assert_calculation(port)
         self.assertEqual(request(port, "/readyz", None), (200, b""))
 
     def test_wire(self):
         with self.service() as port:
-            self.assertEqual(request(port), (200, b'{"result":10}'))
+            self.assert_calculation(port)
             self.assertEqual(request(port, "/private-id?private-query", None)[0], 404)
             self.assertEqual(request(port, body="private-body")[0], 400)
         self.assertEqual({p for p, _, _ in self.server.received}, {"/v1/traces", "/v1/metrics"})
@@ -305,23 +310,32 @@ export_timeout_ms = {timeout}
         self.assertEqual(warnings[0]["level"], "WARN")
         self.assertEqual(warnings[0]["fields"]["reason"], reason)
 
-    def test_null_response_fields_are_unset(self):
-        self.server.replies = {
-            "/v1/traces": (200, b'{"partialSuccess":null}'),
-            "/v1/metrics": (200, b'{"partialSuccess":{"rejectedDataPoints":null}}'),
-        }
-        with self.service() as port:
-            self.healthy(port)
-        self.assertEqual({p for p, _, _ in self.server.received}, set(self.server.replies))
-        events = [entry["fields"]["event"] for entry in self.logs]
-        self.assertNotIn("export_failed", events)
-        self.assertNotIn("export_shutdown_incomplete", events)
+    def test_unset_and_zero_rejections_are_successful(self):
+        for traces, metrics in [
+            (None, {"rejectedDataPoints": None}),
+            ({"rejectedSpans": 0}, {"rejectedDataPoints": "0"}),
+            ({"rejectedSpans": "0"}, {"rejectedDataPoints": 0}),
+        ]:
+            with self.subTest(traces=traces, metrics=metrics):
+                self.server.received.clear()
+                self.server.replies = {
+                    path: (200, json.dumps({"partialSuccess": partial}).encode())
+                    for path, partial in [("/v1/traces", traces), ("/v1/metrics", metrics)]
+                }
+                with self.service() as port:
+                    self.healthy(port)
+                self.assertCountEqual([p for p, _, _ in self.server.received], self.server.replies.keys())
+                events = [entry["fields"]["event"] for entry in self.logs]
+                self.assertNotIn("export_failed", events)
+                self.assertNotIn("export_shutdown_incomplete", events)
 
     def test_collector_failures_are_visible_without_echoing_responses(self):
         for signal, status, body, reason in [
             ("traces", 400, b"private-rejection", "http_status"),
             ("metrics", 204, b"", "invalid_response"),
             ("metrics", 200, b"private-response", "invalid_response"),
+            ("metrics", 200, b'{"partialSuccess":{"rejectedDataPoints":-1}}', "invalid_response"),
+            ("traces", 200, b'{"partialSuccess":{"rejectedSpans":"private-count"}}', "invalid_response"),
             ("traces", 200, b'{"partialSuccess":{"rejectedSpans":"1","errorMessage":"private-reason"}}', "partial_success"),
             ("metrics", 200, b'{"partialSuccess":{"rejectedDataPoints":1}}', "partial_success"),
         ]:
@@ -353,14 +367,21 @@ export_timeout_ms = {timeout}
             self.assertEqual(len(self.server.received), 1)
             self.server.release.set()
         spans, metrics = self.signals()
-        self.assertEqual(len(spans), 320)
+        batch_sizes = [
+            sum(len(scope["spans"]) for scope in payload["resourceSpans"][0]["scopeSpans"])
+            for path, _, payload in self.server.received if path == "/v1/traces"
+        ]
+        self.assertGreater(batch_sizes[0], 0)
+        self.assertEqual(max(batch_sizes), 64)
+        self.assertEqual(len(spans), batch_sizes[0] + 256)
+        self.assertEqual(len({span["spanId"] for span in spans}), len(spans))
         points = metrics["http.server.request.duration"]["histogram"]["dataPoints"]
         self.assertEqual(sum(int(p["count"]) for p in points), 386)
         self.assertNotIn("export_shutdown_incomplete", str(self.logs))
 
     def test_send_timeout_releases_exporter(self):
         self.server.release.clear()
-        with self.service(timeout=200) as port:
+        with self.service() as port:
             for expected in (64, 128):
                 for _ in range(64):
                     self.assertEqual(request(port)[0], 200)
@@ -374,6 +395,12 @@ export_timeout_ms = {timeout}
                 self.assertEqual(len(spans), expected)
                 self.assertEqual(len({s["spanId"] for s in spans}), expected)
             self.healthy(port)
+        failures = [
+            entry["fields"]["reason"] for entry in self.logs
+            if entry["fields"].get("event") == "export_failed"
+            and entry["fields"]["signal"] == "traces"
+        ]
+        self.assertIn("transport", failures)
 
     def test_both_signals_share_cleanup(self):
         self.server.release.clear()

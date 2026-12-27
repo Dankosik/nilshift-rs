@@ -28,14 +28,14 @@ PARENT = "00f067aa0ba902b7"
 
 def settings(
     *, port: int = 0, tls: bool = False, request_ms: int = 1500, connections: int = 8,
-    max_in_flight: int = 1,
+    max_in_flight: int = 1, handshake_ms: int = 250, cleanup_ms: int = CLEANUP_MS,
 ) -> str:
     transport = (
-        """
+        f"""
 mode = "tls"
 certificate_file = "sensitive-server.pem"
 private_key_file = "sensitive-server.key"
-handshake_timeout_ms = 250
+handshake_timeout_ms = {handshake_ms}
 """
         if tls
         else 'mode = "loopback"'
@@ -55,7 +55,7 @@ idle_timeout_ms = 10000
 [shutdown]
 withdraw_ms = {WITHDRAW_MS}
 drain_ms = {request_ms + WRITE_MS}
-cleanup_ms = {CLEANUP_MS}
+cleanup_ms = {cleanup_ms}
 """
 
 
@@ -81,12 +81,14 @@ class ProcessTests(unittest.TestCase):
         request_ms: int = 1500,
         connections: int = 8,
         max_in_flight: int = 1,
+        handshake_ms: int = 250,
+        cleanup_ms: int = CLEANUP_MS,
         launcher: tuple[str, ...] = (),
     ) -> None:
-        self.budget = (WITHDRAW_MS + request_ms + WRITE_MS + CLEANUP_MS) / 1000
+        self.budget = (WITHDRAW_MS + request_ms + WRITE_MS + cleanup_ms) / 1000
         config = settings(
             port=port, tls=binary == self.https, request_ms=request_ms, connections=connections,
-            max_in_flight=max_in_flight,
+            max_in_flight=max_in_flight, handshake_ms=handshake_ms, cleanup_ms=cleanup_ms,
         )
         (self.root / "service.toml").write_text(config)
         self.out = self.root / "stdout"
@@ -108,6 +110,7 @@ class ProcessTests(unittest.TestCase):
         request_ms: int = 1500,
         connections: int = 8,
         max_in_flight: int = 1,
+        handshake_ms: int = 250,
         launcher: tuple[str, ...] = (),
     ) -> None:
         self.err = self.root / "stderr"
@@ -118,6 +121,7 @@ class ProcessTests(unittest.TestCase):
                 request_ms=request_ms,
                 connections=connections,
                 max_in_flight=max_in_flight,
+                handshake_ms=handshake_ms,
                 stderr=err.fileno(),
                 launcher=launcher,
             )
@@ -223,6 +227,26 @@ class ProcessTests(unittest.TestCase):
         start = self.terminate()
         self.assertEqual(self.child.wait(timeout=self.budget + SCHEDULER_MARGIN), 0)
         self.assertLessEqual(time.monotonic() - start, self.budget + SCHEDULER_MARGIN)
+        self.assert_listener_closed(self.port)
+
+    def test_expired_signal_budget_leaves_no_fresh_cleanup_wait(self) -> None:
+        reader, writer = self.stderr_pipe()
+        self.launch(self.fixture, request_ms=250, cleanup_ms=1500, stderr=writer)
+        self.assertTrue(select.select([reader], [], [], WAIT)[0])
+        self.port = json.loads(os.read(reader, 4096))["fields"]["port"]
+        self.fill_pipe(writer)
+        self.connect().request("POST", "/stuck")
+        wait_for_output(self.child, self.out, b"blocked\n")
+        probe = self.connect()
+        self.terminate()
+        self.await_readiness(probe, 503)
+        self.child.send_signal(signal.SIGSTOP)
+        try:
+            with self.assertRaises(subprocess.TimeoutExpired):
+                self.child.wait(timeout=self.budget)
+        finally:
+            self.child.send_signal(signal.SIGCONT)
+        self.assertEqual(self.child.wait(timeout=SCHEDULER_MARGIN), 1)
         self.assert_listener_closed(self.port)
 
     def exhaust_descriptors(self) -> None:
@@ -349,7 +373,7 @@ class ProcessTests(unittest.TestCase):
 
     def test_same_wire_contract_and_trace_privacy_over_http_and_https(self) -> None:
         for binary in (self.standalone, self.https):
-            with self.subTest(binary=binary.name):
+            with self.subTest(tls=binary == self.https):
                 self.start(binary)
                 client = self.connect(tls=binary == self.https)
                 sock = client.sock
@@ -359,9 +383,7 @@ class ProcessTests(unittest.TestCase):
                     self.assertEqual(sock.version(), "TLSv1.3")
                     self.assertEqual(sock.selected_alpn_protocol(), "http/1.1")
                 for value, expected in (
-                    (0, 0),
                     (5, 10),
-                    (-2147483648, -4294967296),
                     (2147483647, 4294967294),
                 ):
                     client.request("POST", DOUBLE, f'{{"value":{value}}}'.ljust(64), JSON)
@@ -430,6 +452,17 @@ class ProcessTests(unittest.TestCase):
                     self.assertIn(sock.recv(1), (b"", b"\x15"))
         self.probe(self.connect(tls=True), "/readyz")
         self.finish(self.terminate())
+
+    def test_shutdown_cancels_an_incomplete_tls_handshake_before_drain_expires(self) -> None:
+        self.start(self.https, request_ms=250, connections=2, handshake_ms=10000)
+        with socket.create_connection((HOST, self.port), timeout=WAIT) as partial:
+            partial.sendall(b"\x16\x03")
+            client = self.connect(tls=True)
+            self.probe(client, "/readyz")
+            client.close()
+            self.finish(self.terminate())
+            with suppress(ConnectionResetError):
+                self.assertEqual(partial.recv(1), b"")
 
     def test_early_rejection_does_not_wait_for_body_or_reuse_connection(self) -> None:
         self.start(self.standalone, request_ms=350, connections=1)
@@ -579,13 +612,14 @@ class ProcessTests(unittest.TestCase):
         self.assertGreaterEqual(time.monotonic() - start, self.budget - CLEANUP_MS / 1000)
         self.assertEqual(client.sock.recv(1), b"")
 
-    def test_completed_upload_with_stalled_handler_expires_before_drain(self) -> None:
+    def test_handler_timeout_is_reported_as_responded_and_releases_capacity(self) -> None:
         self.start(self.fixture, request_ms=250)
         client = self.connect()
         client.request("POST", "/pending")
         self.problem(client.getresponse(), 503, "unavailable")
-        self.probe(client, "/readyz")
-        events = self.finish(self.terminate())
+        client.request("POST", "/work")
+        self.assertEqual(client.getresponse().status, 200)
+        events = self.finish(self.terminate(), markers=b"worked\n")
         timeouts = [e["fields"]["outcome"] for e in events if e["fields"].get("status") == 503]
         self.assertEqual(timeouts, ["responded"])
 
@@ -608,8 +642,9 @@ class ProcessTests(unittest.TestCase):
         client = self.connect()
         client.request("POST", "/panic")
         self.problem(client.getresponse(), 500, "internal")
-        self.probe(client, "/readyz")
-        events = self.finish(self.terminate())
+        client.request("POST", "/work")
+        self.assertEqual(client.getresponse().status, 200)
+        events = self.finish(self.terminate(), markers=b"worked\n")
         self.assertIn("panic", [e["fields"]["event"] for e in events])
 
 

@@ -2,7 +2,7 @@
 
 use probe_db::Error;
 use probe_job::Action;
-use probe_producer::{Commands, Outcome};
+use probe_producer::{Commands, Outcome, UnobservedWriteOutcome};
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use std::time::Duration;
 use tokio::{
@@ -199,22 +199,34 @@ impl Gate {
 
 #[tokio::test]
 async fn missing_commit_reply_is_unknown_and_same_key_recovers_once() -> Result<(), Error> {
-    lose_ack(103, false).await
+    lose_ack(103, AckLoss::ConnectionClosed).await
 }
 
 #[tokio::test]
 async fn lost_ack_after_disconnect_reaches_supervisor() -> Result<(), Error> {
-    lose_ack(106, true).await
+    lose_ack(106, AckLoss::CallerGone).await
 }
 
-async fn lose_ack(key: i64, disconnect: bool) -> Result<(), Error> {
+#[tokio::test]
+async fn commit_timeout_after_visibility_is_unknown_and_same_key_recovers_once() -> Result<(), Error>
+{
+    lose_ack(107, AckLoss::Deadline).await
+}
+
+enum AckLoss {
+    ConnectionClosed,
+    CallerGone,
+    Deadline,
+}
+
+async fn lose_ack(key: i64, loss: AckLoss) -> Result<(), Error> {
     let db = connect().await?;
     let held = lock(&db, key).await?;
     let gate = Gate::open().await?;
     let mut commands = Commands::new(gate.pool.clone())?;
     let reply = commands.submit(key, Action::Confirm)?;
     wait_for(&db, COMMIT_BLOCKED, key).await?;
-    let reply = if disconnect {
+    let reply = if matches!(loss, AckLoss::CallerGone) {
         drop(reply);
         None
     } else {
@@ -231,18 +243,26 @@ async fn lose_ack(key: i64, disconnect: bool) -> Result<(), Error> {
     .await?;
     let (id, jobs) = row(&db, key).await?;
     assert_eq!(jobs, 1);
-    drop(gate.resume);
-    gate.task.await??;
+    let mut pause = Some(gate.resume);
+    if !matches!(loss, AckLoss::Deadline) {
+        drop(pause.take());
+    }
 
     if let Some(reply) = reply {
-        assert_eq!(reply.await??, Outcome::CommitUnknown);
+        let outcome = timeout(Duration::from_secs(8), reply).await???;
+        assert_eq!(outcome, Outcome::CommitUnknown);
         commands.drain().await?;
     } else {
-        assert_eq!(
-            commands.drain().await.unwrap_err().to_string(),
-            "unobserved write outcome"
+        assert!(
+            commands
+                .drain()
+                .await
+                .unwrap_err()
+                .is::<UnobservedWriteOutcome>()
         );
     }
+    drop(pause);
+    gate.task.await??;
     gate.pool.close().await;
     let mut retry = Commands::new(db.clone())?;
     let result = retry.submit(key, Action::Confirm)?;

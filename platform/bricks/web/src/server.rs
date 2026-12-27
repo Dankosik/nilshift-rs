@@ -263,6 +263,43 @@ async fn connection(
 mod tests {
     use super::*;
 
+    #[cfg(feature = "tls")]
+    #[test]
+    fn custom_tls_accepts_only_http11_or_empty_alpn() {
+        use rustls::{
+            ServerConfig, crypto::aws_lc_rs, server::ResolvesServerCertUsingSni, version::TLS13,
+        };
+
+        let config = ServerConfig::builder_with_provider(aws_lc_rs::default_provider().into())
+            .with_protocol_versions(&[&TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(ResolvesServerCertUsingSni::new()));
+        let limits = Limits {
+            max_connections: 1,
+            max_in_flight: 1,
+            max_body_bytes: 64,
+            header_timeout: Duration::from_secs(1),
+            request_timeout: Duration::from_secs(1),
+            write_timeout: Duration::from_secs(1),
+            idle_timeout: Duration::from_secs(1),
+            withdraw: Duration::ZERO,
+            drain: Duration::from_secs(2),
+        };
+        let make_server = |protocols: &[&str]| {
+            let mut config = config.clone();
+            config.alpn_protocols = protocols.iter().map(|p| p.as_bytes().to_vec()).collect();
+            let transport = Transport::Tls {
+                config: Arc::new(config),
+                handshake_timeout: Duration::from_secs(1),
+            };
+            Server::new(Router::new(), transport, limits, std::convert::identity)
+        };
+        assert!(make_server(&[]).is_ok());
+        assert!(make_server(&["http/1.1"]).is_ok());
+        assert_eq!(make_server(&["http/1.1", "h2"]).err(), Some(InvalidLimits));
+    }
+
     #[tokio::test]
     async fn drain_uses_completion_time_even_when_the_supervisor_resumes_late() {
         let cutoff = Instant::now();

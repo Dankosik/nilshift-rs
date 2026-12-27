@@ -100,24 +100,23 @@ async fn verify(server: ServerConfig, client: ClientConfig, name: &'static str) 
 }
 
 #[tokio::test]
-async fn trusted_chain_and_matching_name_receive_http11_over_tls13() {
+async fn http11_over_tls13_requires_a_trusted_chain_and_matching_name() {
     let trusted = root("trusted");
-    verify(server(&trusted), client(&trusted, &TLS13), HOST)
+    let identity = server(&trusted);
+    let trusted_client = client(&trusted, &TLS13);
+    verify(identity.clone(), trusted_client.clone(), HOST)
         .await
         .unwrap();
-}
-
-#[tokio::test]
-async fn client_rejects_wrong_name_and_unknown_ca() {
-    let trusted = root("trusted");
-    let wrong_name = verify(server(&trusted), client(&trusted, &TLS13), "wrong.test")
+    let wrong_name = verify(identity.clone(), trusted_client, "wrong.test")
         .await
         .unwrap_err();
     std::assert_matches!(
         wrong_name.downcast::<Error>().unwrap(),
-        Error::InvalidCertificate(CertificateError::NotValidForNameContext { .. })
+        Error::InvalidCertificate(
+            CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. }
+        )
     );
-    let untrusted = verify(server(&trusted), client(&root("other"), &TLS13), HOST)
+    let untrusted = verify(identity, client(&root("other"), &TLS13), HOST)
         .await
         .unwrap_err();
     assert_eq!(

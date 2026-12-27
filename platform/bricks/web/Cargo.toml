@@ -23,4 +23,5 @@ tokio-rustls = { workspace = true, optional = true }
 tower = { workspace = true, features = ["util"] }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["io-util"] }
+rustls = { workspace = true, features = ["aws_lc_rs", "std"] }
+tokio = { workspace = true, features = ["io-util", "test-util"] }

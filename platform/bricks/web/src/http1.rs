@@ -152,7 +152,35 @@ mod tests {
     use axum::{body::Body, http::header, routing::get};
     use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
+    async fn another_header_fragment_does_not_restart_the_budget() {
+        let timeouts = Http1Timeouts {
+            header_timeout: Duration::from_secs(1),
+            write_timeout: Duration::from_secs(1),
+            idle_timeout: Duration::from_secs(5),
+        };
+        let (mut client, server) = duplex(1024);
+        let (_drain, receiver) = watch::channel(());
+        let session = serve(server, Router::new(), timeouts, receiver);
+        let fragments = async {
+            client
+                .write_all(b"GET / HTTP/1.1\r\nHost: loc")
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            client.write_all(b"al").await.unwrap();
+            assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+        };
+        let start = Instant::now();
+        tokio::time::timeout(Duration::from_millis(1200), async {
+            tokio::join!(session, fragments);
+        })
+        .await
+        .unwrap();
+        assert!(start.elapsed() >= timeouts.header_timeout);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn intermediate_flush_does_not_end_the_write_budget() {
         let app = Router::new().route(
             "/",
@@ -164,27 +192,50 @@ mod tests {
                 ([(header::CONTENT_LENGTH, length.to_string())], body)
             }),
         );
+        let partial = stall_write(app, 1024 * 1024).await;
+        assert_eq!(partial.last(), Some(&2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn final_flush_uses_only_the_budget_left_after_producing_the_body() {
+        let app = Router::new().route(
+            "/",
+            get(|| async {
+                let body = Body::from_stream(futures_util::stream::once(async {
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    Ok::<_, io::Error>(vec![7u8; 8192])
+                }));
+                ([(header::CONTENT_LENGTH, "8192")], body)
+            }),
+        );
+        let partial = stall_write(app, 2048).await;
+        assert_eq!(partial.last(), Some(&7));
+    }
+
+    async fn stall_write(app: Router, capacity: usize) -> Vec<u8> {
         let timeouts = Http1Timeouts {
             header_timeout: Duration::from_secs(5),
             write_timeout: Duration::from_millis(100),
             idle_timeout: Duration::from_secs(5),
         };
-        let (mut client, server) = duplex(1024 * 1024);
+        let (mut client, server) = duplex(capacity);
         let (_drain, receiver) = watch::channel(());
         client
             .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
             .await
             .unwrap();
+        let start = Instant::now();
         tokio::time::timeout(
-            Duration::from_secs(1),
+            Duration::from_millis(130),
             serve(server, app, timeouts, receiver),
         )
         .await
         .unwrap();
+        assert!(start.elapsed() >= timeouts.write_timeout);
         let mut partial = Vec::new();
         client.read_to_end(&mut partial).await.unwrap();
         assert!(partial.starts_with(b"HTTP/1.1 200 "));
-        assert_eq!(partial.len(), 1024 * 1024);
-        assert_eq!(partial.last(), Some(&2));
+        assert_eq!(partial.len(), capacity);
+        partial
     }
 }

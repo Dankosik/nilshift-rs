@@ -1,0 +1,25 @@
+[package]
+name = "standalone"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+otlp = ["http-api/otlp"]
+tls = ["http-api/tls"]
+
+[dependencies]
+axum.workspace = true
+http-api = { path = "../../platform/assembly/http-api" }
+serde.workspace = true
+web = { path = "../../platform/bricks/web" }
+
+[dev-dependencies]
+axum = { workspace = true, features = ["http1", "tokio"] }
+openapiv3.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "sync"] }
+tower = { workspace = true, features = ["util"] }

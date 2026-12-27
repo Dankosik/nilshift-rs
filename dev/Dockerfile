@@ -1,12 +1,16 @@
 FROM rust:1.100.0-slim-trixie AS build
 RUN apt-get update && apt-get install -y --no-install-recommends cmake make g++ && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
-COPY Cargo.toml Cargo.lock ./
-COPY probes ./probes
-RUN cargo fetch --locked
+COPY . .
+RUN cargo fetch --locked --target host-tuple
 ARG PACKAGE=probe-producer
-RUN --network=none cargo build --frozen --release -p "$PACKAGE" && cp "target/release/$PACKAGE" /probe
+ARG FEATURES=""
+RUN --network=none --mount=type=cache,target=/target,sharing=locked \
+    find . -type f -exec touch {} + && \
+    cargo build --frozen --release --target-dir /target -p "$PACKAGE" --bin "$PACKAGE" --features "$FEATURES" && \
+    cp "/target/release/$PACKAGE" /app
 
 FROM gcr.io/distroless/cc-debian13:nonroot
-COPY --from=build /probe /probe
-ENTRYPOINT ["/probe"]
+COPY --from=build /app /app
+USER 65532:65532
+ENTRYPOINT ["/app"]

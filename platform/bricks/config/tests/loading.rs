@@ -38,7 +38,7 @@ fn assert_invalid_config<P>(result: Result<Config<P>, Error>, field: &str) {
     let Err(error) = result else {
         panic!("expected invalid configuration for {field}")
     };
-    assert_eq!((error.class, error.field), ("invalid_config", field));
+    assert_eq!((error.class(), error.field()), ("invalid_config", field));
 }
 
 #[test]
@@ -273,8 +273,9 @@ fn diagnostics_do_not_carry_values_or_parser_sources() {
         let Err(error) = result else {
             panic!("unexpected success")
         };
-        assert_eq!((error.class, error.field), (class, field));
-        assert!(!format!("{error} {error:?}").contains(canary));
+        assert_eq!((error.class(), error.field()), (class, field));
+        assert_eq!(error.to_string(), format!("{class} ({field})"));
+        assert!(!format!("{error:?}").contains(canary));
         assert!(std::error::Error::source(&error).is_none());
     }
 }
@@ -287,24 +288,21 @@ fn regular_file_limits_apply_to_configuration_and_binary_materials() {
     at_limit.push(b' ');
     assert!(matches!(
         standalone(at_limit),
-        Err(Error {
-            class: "too_large",
-            ..
-        })
+        Err(error) if error.class() == "too_large"
     ));
     with_file([0, 255], |path| {
         assert_eq!(read_regular_file(path, 2, "file").unwrap(), [0, 255]);
         let error = read_regular_file(path, 1, "file").unwrap_err();
-        assert_eq!((error.class, error.field), ("too_large", "file"));
+        assert_eq!((error.class(), error.field()), ("too_large", "file"));
         let error = read_regular_file(path, 1, "transport.private_key_file").unwrap_err();
         assert_eq!(
-            (error.class, error.field),
+            (error.class(), error.field()),
             ("too_large", "transport.private_key_file")
         );
     });
     for path in [Path::new("/dev/null"), Path::new(".")] {
         assert_eq!(
-            read_regular_file(path, 1, "file").unwrap_err().class,
+            read_regular_file(path, 1, "file").unwrap_err().class(),
             "not_regular"
         );
     }
@@ -329,5 +327,5 @@ fn a_fifo_with_no_writer_is_rejected_without_waiting_for_one() {
         .recv_timeout(Duration::from_secs(2))
         .expect("blocked opening FIFO");
     task.join().unwrap();
-    assert_eq!(result.unwrap_err().class, "not_regular");
+    assert_eq!(result.unwrap_err().class(), "not_regular");
 }

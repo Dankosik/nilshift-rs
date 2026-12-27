@@ -60,7 +60,7 @@ impl StartupFailure {
 
     fn diagnostic(self) -> (&'static str, &'static str) {
         match self {
-            Self::Config(config::Error { class, field }) => (class, field),
+            Self::Config(error) => (error.class(), error.field()),
             Self::InvalidArguments => ("invalid_arguments", CONFIG_FLAG),
             Self::InitFailed(field) => ("init_failed", field),
             #[cfg(not(all(feature = "tls", feature = "otlp")))]

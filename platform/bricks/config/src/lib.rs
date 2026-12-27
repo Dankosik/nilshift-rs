@@ -103,23 +103,50 @@ impl Otlp {
 }
 
 #[derive(Debug)]
+enum ErrorClass {
+    InvalidConfig,
+    InvalidUtf8,
+    OpenFailed,
+    StatFailed,
+    NotRegular,
+    ReadFailed,
+    TooLarge,
+}
+
+#[derive(Debug)]
 pub struct Error {
-    pub class: &'static str,
-    pub field: &'static str,
+    class: ErrorClass,
+    field: &'static str,
 }
 
 impl Error {
     pub fn invalid(field: &'static str) -> Self {
         Self {
-            class: "invalid_config",
+            class: ErrorClass::InvalidConfig,
             field,
         }
+    }
+
+    pub const fn class(&self) -> &'static str {
+        match self.class {
+            ErrorClass::InvalidConfig => "invalid_config",
+            ErrorClass::InvalidUtf8 => "invalid_utf8",
+            ErrorClass::OpenFailed => "open_failed",
+            ErrorClass::StatFailed => "stat_failed",
+            ErrorClass::NotRegular => "not_regular",
+            ErrorClass::ReadFailed => "read_failed",
+            ErrorClass::TooLarge => "too_large",
+        }
+    }
+
+    pub const fn field(&self) -> &'static str {
+        self.field
     }
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} ({})", self.class, self.field)
+        write!(f, "{} ({})", self.class(), self.field())
     }
 }
 
@@ -149,20 +176,20 @@ pub fn read_regular_file(
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
         .open(path)
-        .map_err(|_| failure("open_failed"))?;
+        .map_err(|_| failure(ErrorClass::OpenFailed))?;
     if !file
         .metadata()
-        .map_err(|_| failure("stat_failed"))?
+        .map_err(|_| failure(ErrorClass::StatFailed))?
         .is_file()
     {
-        return Err(failure("not_regular"));
+        return Err(failure(ErrorClass::NotRegular));
     }
     let mut bytes = Vec::new();
     file.take((max_bytes as u64).saturating_add(1))
         .read_to_end(&mut bytes)
-        .map_err(|_| failure("read_failed"))?;
+        .map_err(|_| failure(ErrorClass::ReadFailed))?;
     if bytes.len() > max_bytes {
-        return Err(failure("too_large"));
+        return Err(failure(ErrorClass::TooLarge));
     }
     Ok(bytes)
 }
@@ -189,7 +216,7 @@ fn load_config<P>(
 ) -> Result<Config<P>, Error> {
     let bytes = read_regular_file(path, CONFIG_BYTES, CONFIG_FILE_FIELD)?;
     let input = str::from_utf8(&bytes).map_err(|_| Error {
-        class: "invalid_utf8",
+        class: ErrorClass::InvalidUtf8,
         field: CONFIG_FILE_FIELD,
     })?;
     let Document {

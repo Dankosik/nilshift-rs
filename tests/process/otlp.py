@@ -381,7 +381,7 @@ export_timeout_ms = {timeout}
 
     def test_send_timeout_releases_exporter(self):
         self.server.release.clear()
-        with self.service(timeout=200) as port:
+        with self.service() as port:
             for expected in (64, 128):
                 for _ in range(64):
                     self.assertEqual(request(port)[0], 200)
@@ -395,6 +395,12 @@ export_timeout_ms = {timeout}
                 self.assertEqual(len(spans), expected)
                 self.assertEqual(len({s["spanId"] for s in spans}), expected)
             self.healthy(port)
+        failures = [
+            entry["fields"]["reason"] for entry in self.logs
+            if entry["fields"].get("event") == "export_failed"
+            and entry["fields"]["signal"] == "traces"
+        ]
+        self.assertIn("transport", failures)
 
     def test_both_signals_share_cleanup(self):
         self.server.release.clear()

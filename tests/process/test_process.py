@@ -487,6 +487,7 @@ class ProcessTests(unittest.TestCase):
                 with http.HTTPResponse(sock) as reply:
                     reply.begin()
                     self.problem(reply, status, code)
+                    self.assertEqual(reply.getheader("Connection"), "close")
                 sock.settimeout(1)
                 self.assertEqual(sock.recv(1), b"")
         self.probe(self.connect(), "/readyz")
@@ -537,7 +538,7 @@ class ProcessTests(unittest.TestCase):
         self.assertEqual(refusals, ["admission_rejected"])
 
     def test_interrupted_upload_releases_slot_and_saturation_precedes_decoding(self) -> None:
-        self.start(self.standalone)
+        self.start(self.standalone, request_ms=4000)
         client = self.connect()
         sender = self.connect()
         sender.request(
@@ -549,9 +550,11 @@ class ProcessTests(unittest.TestCase):
         sender.send(b"{")
         self.probe(client, "/readyz")
         client.request("POST", DOUBLE, b"{", JSON)
-        self.problem(client.getresponse(), 503, "unavailable")
+        refusal = client.getresponse()
+        self.problem(refusal, 503, "unavailable")
+        self.assertEqual(refusal.getheader("Connection"), "close")
         sender.close()
-        end = time.monotonic() + WAIT
+        end = time.monotonic() + 1
         while time.monotonic() < end:
             client.request("POST", DOUBLE, b'{"value":5}', JSON)
             reply = client.getresponse()
@@ -559,6 +562,7 @@ class ProcessTests(unittest.TestCase):
                 self.assertEqual(json.loads(reply.read()), {"result": 10})
                 break
             self.problem(reply, 503, "unavailable")
+            self.assertEqual(reply.getheader("Connection"), "close")
         else:
             self.fail("interrupted upload did not release admission")
         self.finish(self.terminate())

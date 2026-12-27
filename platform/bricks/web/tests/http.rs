@@ -345,8 +345,13 @@ async fn a_handler_that_ignores_a_complete_upload_cannot_blame_the_client() {
 async fn abandoning_a_pending_upload_does_not_make_later_work_a_client_timeout() {
     let app = Router::new().route(
         "/optional",
-        post(|body: axum::body::Body| async move {
-            assert!(axum::body::to_bytes(body, 64).now_or_never().is_none());
+        post(|request: axum::extract::Request| async move {
+            use axum::extract::FromRequest;
+            assert!(
+                JsonObject::<Value>::from_request(request, &())
+                    .now_or_never()
+                    .is_none()
+            );
             std::future::pending::<()>().await
         }),
     );
@@ -357,7 +362,7 @@ async fn abandoning_a_pending_upload_does_not_make_later_work_a_client_timeout()
     run(app, limits, async |addr, stop| {
         let socket = send(
             addr,
-            "POST /optional HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\n\r\n",
+            "POST /optional HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 1\r\n\r\n",
         )
         .await;
         problem(&reply(socket, 503).await, 503, "unavailable");
@@ -391,6 +396,7 @@ async fn body_read_and_processing_fail_with_distinct_statuses_and_release_capaci
                 reply(socket, status).await
             };
             problem(&response, status, code);
+            assert!(response.contains("connection: close"));
             request(addr, "POST /parse", 415).await;
         }
         stop.send(Instant::now()).unwrap();
@@ -408,18 +414,19 @@ async fn headers(socket: &mut BufReader<TcpStream>, status: u16) {
 }
 
 #[tokio::test]
-async fn buffered_rejected_body_is_consumed_before_the_next_request() {
-    let app = Router::new().route("/parse", post(|_: JsonObject<Value>| async {}));
+async fn hyper_drains_a_buffered_body_ignored_by_the_handler_before_reuse() {
+    let app = Router::new().route("/ignore", post(|| async { "ignored" }));
     run(app, limits(), async |addr, stop| {
         let requests = concat!(
-            "POST /parse HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain\r\nContent-Length: 4\r\n\r\njunk",
+            "POST /ignore HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\njunk",
             "GET /livez HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
         );
-        let responses = reply(send(addr, requests).await, 415).await;
-        let (rejection, _) = responses.split_once("HTTP/1.1 200 OK\r\n").unwrap();
-        problem(rejection, 415, "unsupported_media_type");
+        let responses = reply(send(addr, requests).await, 200).await;
+        assert!(responses.contains("\r\n\r\nignoredHTTP/1.1 200 OK\r\n"));
         stop.send(Instant::now()).unwrap();
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

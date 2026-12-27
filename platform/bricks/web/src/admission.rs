@@ -11,7 +11,7 @@ use std::{
 
 use axum::{
     extract::{DefaultBodyLimit, Request, State},
-    http::{Method, header},
+    http::{HeaderValue, Method, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
 };
@@ -56,7 +56,8 @@ pub(super) async fn admit(
     request: Request,
     next: Next,
 ) -> Response {
-    match request.uri().path() {
+    let has_body = !request.body().is_end_stream();
+    let mut response = match request.uri().path() {
         LIVE_PATH | READY_PATH if request.method() != PROBE_METHOD => (
             [(header::ALLOW, PROBE_METHOD.as_str())],
             Problem::MethodNotAllowed,
@@ -67,14 +68,33 @@ pub(super) async fn admit(
         READY_PATH => ().into_response(),
         _ => match request_slots.try_acquire() {
             Err(_) => rejected(),
-            Ok(_permit) => run_request(request, next, limits).await,
+            Ok(_permit) => run_request(request, next, limits, has_body).await,
         },
+    };
+    if has_body
+        && (was_admission_rejected(&response)
+            || matches!(
+                response.status(),
+                StatusCode::REQUEST_TIMEOUT
+                    | StatusCode::PAYLOAD_TOO_LARGE
+                    | StatusCode::UNSUPPORTED_MEDIA_TYPE
+            ))
+    {
+        response
+            .headers_mut()
+            .insert(header::CONNECTION, HeaderValue::from_static("close"));
     }
+    response
 }
 
-async fn run_request(mut request: Request, next: Next, limits: RequestLimits) -> Response {
+async fn run_request(
+    mut request: Request,
+    next: Next,
+    limits: RequestLimits,
+    has_body: bool,
+) -> Response {
     let deadline = Instant::now() + limits.request_timeout;
-    let upload = (!request.body().is_end_stream()).then(JsonUpload::default);
+    let upload = has_body.then(JsonUpload::default);
     if let Some(upload) = &upload {
         request.extensions_mut().insert(upload.clone());
     }

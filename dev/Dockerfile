@@ -1,6 +1,10 @@
-FROM rust:1.100.0-slim-trixie AS build
+FROM rust:1.100.0-slim-trixie AS toolchain
 RUN apt-get update && apt-get install -y --no-install-recommends cmake make g++ && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
+COPY rust-toolchain.toml .
+RUN rustup toolchain install --no-self-update && rustc --version
+
+FROM toolchain AS build
 COPY . .
 RUN cargo fetch --locked --target host-tuple
 ARG PACKAGE=probe-producer

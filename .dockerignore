@@ -1,6 +1,7 @@
 *
 !Cargo.toml
 !Cargo.lock
+!rust-toolchain.toml
 !probes/*/Cargo.toml
 !probes/*/src/**/*.rs
 !probes/migrate/build.rs

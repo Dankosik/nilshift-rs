@@ -16,6 +16,8 @@ from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from certificates import issue_ca, issue_identity
+
 BINARY = Path(sys.argv.pop(1)).resolve()
 TRACE = "4bf92f3577b34da6a3ce929d0e0e4736"
 PARENT = "00f067aa0ba902b7"
@@ -26,66 +28,6 @@ HEADERS = {
     "tracestate": "vendor=private-trace",
     "baggage": "key=private-data",
 }
-
-
-def certificates(folder):
-    def openssl(*args):
-        subprocess.run(["openssl", *args], cwd=folder, check=True, stderr=subprocess.PIPE)
-
-    for name in ("ca", "untrusted"):
-        openssl(
-            "req",
-            "-new",
-            "-x509",
-            "-nodes",
-            "-newkey",
-            "ec",
-            "-pkeyopt",
-            "ec_paramgen_curve:prime256v1",
-            "-days",
-            "1",
-            "-subj",
-            f"/CN={name}",
-            "-addext",
-            "basicConstraints=critical,CA:TRUE",
-            "-keyout",
-            f"{name}.key",
-            "-out",
-            f"{name}.pem",
-        )
-    openssl(
-        "req",
-        "-new",
-        "-nodes",
-        "-newkey",
-        "ec",
-        "-pkeyopt",
-        "ec_paramgen_curve:prime256v1",
-        "-subj",
-        "/CN=receiver",
-        "-keyout",
-        "leaf.key",
-        "-out",
-        "leaf.csr",
-    )
-    (folder / "extensions").write_text("subjectAltName=IP:127.0.0.1\nbasicConstraints=CA:FALSE\n")
-    openssl(
-        "x509",
-        "-req",
-        "-in",
-        "leaf.csr",
-        "-CA",
-        "ca.pem",
-        "-CAkey",
-        "ca.key",
-        "-CAcreateserial",
-        "-days",
-        "1",
-        "-extfile",
-        "extensions",
-        "-out",
-        "leaf.pem",
-    )
 
 
 class Collector(ThreadingHTTPServer):
@@ -133,7 +75,8 @@ class Export(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(temp.cleanup)
         cls.folder = Path(temp.name)
-        certificates(cls.folder)
+        issue_identity(cls.folder, ca="ca", server="leaf")
+        issue_ca(cls.folder, "untrusted")
 
     def setUp(self):
         server = self.server = Collector(("127.0.0.1", 0), Receiver)
@@ -325,10 +268,12 @@ export_timeout_ms = {timeout}
         (self.folder / "bad.pem").write_text("private-ca")
         ca = (self.folder / "ca.pem").read_bytes()
         (self.folder / "joined.pem").write_bytes(ca.rstrip() + ca)
+        (self.folder / "mixed.pem").write_bytes(ca + (self.folder / "leaf.key").read_bytes())
         for args, category, field in [
             ({"ca": "private-missing.pem"}, "open_failed", "telemetry.otlp.ca_file"),
             ({"ca": "bad.pem"}, "invalid_trust", "telemetry.otlp.ca_file"),
             ({"ca": "joined.pem"}, "invalid_trust", "telemetry.otlp.ca_file"),
+            ({"ca": "mixed.pem"}, "invalid_trust", "telemetry.otlp.ca_file"),
             ({"endpoint": "https://-collector.example:4318"}, "invalid_config", "telemetry.otlp.endpoint"),
             ({"ca": "leaf.pem"}, "invalid_trust", "telemetry.otlp.ca_file"),
             ({"endpoint": "http://127.0.0.1:4318"}, "invalid_config", "telemetry.otlp.endpoint"),

@@ -162,7 +162,7 @@ fn has_supported_json_headers(headers: &HeaderMap) -> bool {
 }
 
 fn is_utf8(value: &str) -> bool {
-    let quoted = value.strip_prefix('"').and_then(|v| v.strip_suffix('"'));
+    let quoted = value.strip_circumfix('"', '"');
     let mut bytes = quoted.unwrap_or(value).bytes();
     let decoded = std::iter::from_fn(move || match bytes.next()? {
         b'\\' if quoted.is_some() => Some(bytes.next().unwrap_or(b'\\')),

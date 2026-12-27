@@ -36,6 +36,7 @@ fn malformed_missing_or_ambiguous_material_fails_closed() {
     rejects("-----BEGIN CERTIFICATE-----\nbroken", &pem);
     rejects(&cert, "-----BEGIN PRIVATE KEY-----\nsecret");
     rejects(&format!("{cert}{pem}"), &pem);
+    rejects(&cert, &format!("{pem}{cert}"));
     rejects(&format!("{}{cert}", cert.trim_end()), &pem);
     rejects(&cert, &format!("{}{pem}", pem.trim_end()));
     rejects(&cert, &format!("{pem}{pem}"));

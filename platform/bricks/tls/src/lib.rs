@@ -1,9 +1,6 @@
 use std::fmt;
 
-use rustls::pki_types::{
-    CertificateDer, DnsName, PrivateKeyDer,
-    pem::{PemObject, SectionKind},
-};
+use rustls::pki_types::{CertificateDer, DnsName, PrivateKeyDer, pem::PemObject};
 use rustls::{ServerConfig, crypto::aws_lc_rs, version::TLS13};
 use x509_parser::{certificate::X509Certificate, extensions::GeneralName, parse_x509_certificate};
 
@@ -24,27 +21,21 @@ pub fn server_config(chain_pem: &[u8], key_pem: &[u8]) -> Result<ServerConfig, I
         return Err(InvalidIdentity);
     }
     let mut chain = Vec::new();
-    for section in <(SectionKind, Vec<u8>)>::pem_slice_iter(chain_pem) {
-        let Ok((SectionKind::Certificate, der)) = section else {
-            return Err(InvalidIdentity);
-        };
+    for section in CertificateDer::pem_slice_iter(chain_pem) {
+        let der = section.map_err(|_| InvalidIdentity)?;
         let Ok(([], cert)) = parse_x509_certificate(&der) else {
             return Err(InvalidIdentity);
         };
         if chain.is_empty() {
             check_leaf(&cert)?;
         }
-        chain.push(CertificateDer::from(der));
+        chain.push(der);
     }
     if chain.len() != certificates {
         return Err(InvalidIdentity);
     }
 
-    let mut keys = <(SectionKind, Vec<u8>)>::pem_slice_iter(key_pem);
-    let (Some(Ok((kind, der))), None) = (keys.next(), keys.next()) else {
-        return Err(InvalidIdentity);
-    };
-    let key = PrivateKeyDer::from_pem(kind, der).ok_or(InvalidIdentity)?;
+    let key = PrivateKeyDer::from_pem_slice(key_pem).map_err(|_| InvalidIdentity)?;
 
     let mut config = ServerConfig::builder_with_provider(aws_lc_rs::default_provider().into())
         .with_protocol_versions(&[&TLS13])
@@ -85,17 +76,13 @@ fn check_leaf(leaf: &X509Certificate<'_>) -> Result<(), InvalidIdentity> {
         _ => false,
     });
 
-    if leaf.validity().is_valid()
+    (leaf.validity().is_valid()
         && has_server_name
         && leaf
             .iter_extensions()
             .all(|ext| ext.parsed_extension().error().is_none())
         && constraints.is_none_or(|ext| !ext.value.ca)
         && usage.is_none_or(|ext| ext.value.digital_signature())
-        && purpose.is_none_or(|ext| ext.value.server_auth)
-    {
-        Ok(())
-    } else {
-        Err(InvalidIdentity)
-    }
+        && purpose.is_none_or(|ext| ext.value.server_auth))
+    .ok_or(InvalidIdentity)
 }

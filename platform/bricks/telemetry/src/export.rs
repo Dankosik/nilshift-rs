@@ -16,10 +16,7 @@ use reqwest::{Client, Url, redirect};
 use rustls::{
     ClientConfig, RootCertStore,
     crypto::aws_lc_rs,
-    pki_types::{
-        CertificateDer, ServerName,
-        pem::{PemObject, SectionKind},
-    },
+    pki_types::{CertificateDer, ServerName, pem::PemObject},
     version::TLS13,
 };
 use tokio::{
@@ -148,7 +145,7 @@ fn configure_http_exporter<B: WithExportConfig + WithHttpConfig>(
 }
 
 fn collector_origin(endpoint: &str) -> Result<String, ExportError> {
-    let endpoint = endpoint.strip_suffix('/').unwrap_or(endpoint);
+    let endpoint = endpoint.trim_suffix('/');
     let (scheme, authority) = endpoint.split_once("://").ok_or(ExportError::Endpoint)?;
     if !scheme.eq_ignore_ascii_case("https")
         || authority.contains(['@', '/', '\\', '?', '#'])
@@ -169,10 +166,8 @@ fn collector_origin(endpoint: &str) -> Result<String, ExportError> {
 fn collector_roots(ca: &[u8]) -> Result<RootCertStore, ExportError> {
     let pem = str::from_utf8(ca).map_err(|_| ExportError::Trust)?;
     let mut roots = RootCertStore::empty();
-    for section in <(SectionKind, Vec<u8>)>::pem_slice_iter(ca) {
-        let Ok((SectionKind::Certificate, der)) = section else {
-            return Err(ExportError::Trust);
-        };
+    for section in CertificateDer::pem_slice_iter(ca) {
+        let der = section.map_err(|_| ExportError::Trust)?;
         let Ok(([], cert)) = parse_x509_certificate(&der) else {
             return Err(ExportError::Trust);
         };
@@ -185,9 +180,7 @@ fn collector_roots(ca: &[u8]) -> Result<RootCertStore, ExportError> {
         {
             return Err(ExportError::Trust);
         }
-        roots
-            .add(CertificateDer::from(der))
-            .map_err(|_| ExportError::Trust)?;
+        roots.add(der).map_err(|_| ExportError::Trust)?;
     }
     if roots.is_empty() || roots.len() != pem.matches("-----BEGIN ").count() {
         return Err(ExportError::Trust);
@@ -346,10 +339,7 @@ mod tests {
     #[test]
     fn collector_origin_requires_a_host_and_a_usable_port() {
         for endpoint in ["https://", "https://:4318", "https://example.test:0"] {
-            assert!(matches!(
-                collector_origin(endpoint),
-                Err(ExportError::Endpoint)
-            ));
+            std::assert_matches!(collector_origin(endpoint), Err(ExportError::Endpoint));
         }
         assert_eq!(
             collector_origin("HTTPS://EXAMPLE.test:443/").unwrap(),

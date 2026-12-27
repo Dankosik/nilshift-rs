@@ -2,15 +2,14 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-version=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+toolchain=$(docker build -q --target toolchain -f dev/Dockerfile .)
 volume=$(docker volume create)
 trap 'docker volume rm "$volume" >/dev/null' EXIT
 product() {
     local network=$1
     shift
     docker run --rm -i --network "$network" --volume "$volume:/copy" --workdir /copy/product \
-        --env CARGO_HOME=/copy/registry --env RUSTUP_TOOLCHAIN="$version" \
-        "rust:$version-slim-trixie" "$@"
+        --env CARGO_HOME=/copy/registry "$toolchain" "$@"
 }
 
 git ls-files -z Cargo.toml LICENSE rust-toolchain.toml platform examples/standalone |

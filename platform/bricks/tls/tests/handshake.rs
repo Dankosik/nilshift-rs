@@ -113,10 +113,10 @@ async fn client_rejects_wrong_name_and_unknown_ca() {
     let wrong_name = verify(server(&trusted), client(&trusted, &TLS13), "wrong.test")
         .await
         .unwrap_err();
-    assert!(matches!(
+    std::assert_matches!(
         wrong_name.downcast::<Error>().unwrap(),
         Error::InvalidCertificate(CertificateError::NotValidForNameContext { .. })
-    ));
+    );
     let untrusted = verify(server(&trusted), client(&root("other"), &TLS13), HOST)
         .await
         .unwrap_err();

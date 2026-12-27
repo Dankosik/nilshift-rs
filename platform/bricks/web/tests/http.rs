@@ -239,15 +239,16 @@ async fn impossible_limits_and_plaintext_outside_loopback_are_rejected() {
             ..limits()
         },
     ] {
-        assert!(matches!(
+        assert_eq!(
             Server::new(
                 Router::new(),
                 Transport::Loopback,
                 invalid,
                 std::convert::identity
-            ),
-            Err(InvalidLimits)
-        ));
+            )
+            .err(),
+            Some(InvalidLimits)
+        );
     }
     let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
     let server = Server::new(

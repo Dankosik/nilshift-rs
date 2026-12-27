@@ -8,17 +8,17 @@ layers:
 
 check: layers
     cargo fmt --all -- --check
-    cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+    CARGO_BUILD_WARNINGS=deny cargo clippy --locked --workspace --all-targets --all-features
     cargo test --locked --workspace
     shellcheck dev/*.sh
 
 test-process:
-    python3 -X dev tests/process/test_process.py
+    python3 -B -X dev tests/process/test_process.py
 
 test-otlp:
     cargo test --locked -p telemetry --features otlp --lib
     cargo build --locked -p standalone --features tls,otlp
-    target=$(cargo metadata --locked --no-deps --format-version 1 | jq -er .target_directory) && python3 dev/otlp.py "$target/debug/standalone"
+    target=$(cargo metadata --locked --no-deps --format-version 1 | jq -er .target_directory) && python3 -B tests/process/otlp.py "$target/debug/standalone"
 
 test-integration:
     bash dev/postgres.sh

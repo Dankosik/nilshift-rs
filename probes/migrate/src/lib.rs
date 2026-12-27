@@ -37,8 +37,5 @@ pub async fn apply_service(pool: &PgPool) -> Result<(), Error> {
     let verified: bool = sqlx::query_scalar(include_str!("verify.sql"))
         .fetch_one(pool)
         .await?;
-    if !verified {
-        return Err("migration postconditions failed".into());
-    }
-    Ok(())
+    verified.ok_or_else(|| "migration postconditions failed".into())
 }

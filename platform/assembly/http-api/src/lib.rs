@@ -1,6 +1,7 @@
 use std::{
     env,
     ffi::OsString,
+    mem::DropGuard,
     net::SocketAddr,
     panic,
     path::{Path, PathBuf},
@@ -153,22 +154,17 @@ fn process<P>(
     let Ok(diagnostics) = telemetry::install() else {
         return ExitCode::FAILURE;
     };
-    let run = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-        run_server(service, load, router)
-    }));
-    let (exit, end) = match run {
-        Ok(Ok(done)) => (done.outcome.report(service), done.diagnostics_deadline),
-        Ok(Err(error)) => {
-            let exit = Outcome::StartupFailed(error).report(service);
-            (exit, Instant::now() + Duration::from_millis(100))
+    let diagnostics = DropGuard::new(diagnostics, |logs| {
+        logs.shutdown(std::time::Instant::now() + Duration::from_millis(100));
+    });
+    match run_server(service, load, router) {
+        Ok(done) => {
+            let exit = done.outcome.report(service);
+            DropGuard::dismiss(diagnostics).shutdown(done.diagnostics_deadline.into_std());
+            exit
         }
-        Err(payload) => {
-            diagnostics.shutdown(std::time::Instant::now() + Duration::from_millis(100));
-            panic::resume_unwind(payload)
-        }
-    };
-    diagnostics.shutdown(end.into_std());
-    exit
+        Err(error) => Outcome::StartupFailed(error).report(service),
+    }
 }
 
 fn config_path(mut args: impl Iterator<Item = OsString>) -> Option<PathBuf> {

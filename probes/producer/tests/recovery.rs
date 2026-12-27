@@ -6,7 +6,6 @@ use probe_producer::{Commands, Outcome};
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use std::time::Duration;
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::oneshot,
     task::JoinHandle,
@@ -148,7 +147,7 @@ impl Gate {
         let upstream = options.get_port();
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
         let port = listener.local_addr()?.port();
-        let (pause, mut request) = oneshot::channel();
+        let (pause, request) = oneshot::channel();
         let (ack, paused) = oneshot::channel();
         let (resume, release) = oneshot::channel();
         let task = tokio::spawn(async move {
@@ -157,26 +156,20 @@ impl Gate {
             let (mut from_client, mut to_client) = client.split();
             let (mut from_server, mut to_server) = server.split();
             let downstream = async {
-                let mut buf = [0; 8192];
-                loop {
-                    tokio::select! {
-                        _=&mut request => break,
-                        read=from_server.read(&mut buf) => {
-                            let n=read?;
-                            if n==0 {return Ok(());}
-                            to_client.write_all(&buf[..n]).await?;
-                        }
-                    }
+                let mut copy = std::pin::pin!(tokio::io::copy(&mut from_server, &mut to_client));
+                tokio::select! {
+                    _ = request => {}
+                    result = &mut copy => return result.map(|_| ()),
                 }
                 let _ = ack.send(());
                 if release.await.is_ok() {
-                    tokio::io::copy(&mut from_server, &mut to_client).await?;
+                    copy.await?;
                 }
                 Ok(())
             };
             tokio::select! {
-                sent=tokio::io::copy(&mut from_client,&mut to_server)=>sent.map(|_|()),
-                result=downstream=>result,
+                sent = tokio::io::copy(&mut from_client, &mut to_server) => sent.map(|_| ()),
+                result = downstream => result,
             }
         });
         let pool = PgPoolOptions::new()

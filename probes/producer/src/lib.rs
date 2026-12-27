@@ -85,10 +85,9 @@ async fn execute(
     match timeout(Duration::from_secs(5), tx.commit()).await {
         Ok(Ok(())) => Ok(staged),
         Ok(Err(sqlx::Error::Database(ref error)))
-            if matches!(
-                error.code().as_deref(),
-                Some("23503" | "23505" | "40001" | "40P01")
-            ) =>
+            if error.is_foreign_key_violation()
+                || error.is_unique_violation()
+                || matches!(error.code().as_deref(), Some("40001" | "40P01")) =>
         {
             Ok(Outcome::RolledBack)
         }

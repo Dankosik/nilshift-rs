@@ -13,6 +13,8 @@ import unittest
 from contextlib import suppress
 from pathlib import Path
 
+from certificates import issue_identity
+
 HOST = "127.0.0.1"
 WAIT = 5
 WITHDRAW_MS = 400
@@ -46,64 +48,6 @@ def build(destination: Path, package: str, *flags: str) -> Path:
     ]
     shutil.copy(binary, destination)
     return destination
-
-
-def identity(directory: Path) -> ssl.SSLContext:
-    def issue(name: str, *args: str) -> None:
-        subprocess.run(
-            [
-                "openssl",
-                "req",
-                "-x509",
-                "-newkey",
-                "ec",
-                "-pkeyopt",
-                "ec_paramgen_curve:prime256v1",
-                "-noenc",
-                "-days",
-                "1",
-                "-subj",
-                f"/CN={name}",
-                "-keyout",
-                f"{name}.key",
-                "-out",
-                f"{name}.pem",
-                "-addext",
-                "subjectKeyIdentifier=hash",
-                *args,
-            ],
-            cwd=directory,
-            check=True,
-            timeout=WAIT,
-        )
-
-    issue(
-        "root",
-        "-addext",
-        "basicConstraints=critical,CA:TRUE",
-        "-addext",
-        "keyUsage=critical,keyCertSign,cRLSign",
-    )
-    issue(
-        "sensitive-server",
-        "-CA",
-        "root.pem",
-        "-CAkey",
-        "root.key",
-        "-addext",
-        "basicConstraints=critical,CA:FALSE",
-        "-addext",
-        "keyUsage=critical,digitalSignature",
-        "-addext",
-        "extendedKeyUsage=serverAuth",
-        "-addext",
-        f"subjectAltName=IP:{HOST}",
-        "-addext",
-        "authorityKeyIdentifier=keyid:always",
-    )
-    context = ssl.create_default_context(cafile=directory / "root.pem")
-    context.set_alpn_protocols(["h2", "http/1.1"])
-    return context
 
 
 def settings(
@@ -148,7 +92,9 @@ class ProcessTests(unittest.TestCase):
         cls.standalone = build(cls.root / "plain", "standalone")
         cls.https = build(cls.root / "secure", "standalone", "--features", "tls")
         cls.fixture = build(cls.root / "fixture", "process-fixture")
-        cls.trust = identity(cls.root)
+        issue_identity(cls.root, ca="root", server="sensitive-server")
+        cls.trust = ssl.create_default_context(cafile=cls.root / "root.pem")
+        cls.trust.set_alpn_protocols(["h2", "http/1.1"])
 
     def launch(
         self,
@@ -317,9 +263,10 @@ class ProcessTests(unittest.TestCase):
     def exhaust_descriptors(self) -> None:
         for _ in range(32):
             try:
-                self.connect()
+                sock = socket.create_connection((HOST, self.port), timeout=WAIT)
             except (ConnectionRefusedError, ConnectionResetError):
                 break
+            self.addCleanup(sock.close)
 
     def test_listener_failure_reports_io_category(self) -> None:
         self.start(

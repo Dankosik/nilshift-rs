@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from test_process import identity
+from certificates import issue_identity
 
 ROOT = Path(__file__).resolve().parents[2]
 CONFIG = ROOT / "examples/standalone/config"
@@ -42,7 +42,7 @@ class ImageTests(unittest.TestCase):
         config = (CONFIG / ("https.toml" if features else "loopback.toml")).read_text()
         config = config.replace("max_in_flight = 32", "max_in_flight = 1")
         if features:
-            identity(folder)
+            issue_identity(folder, ca="root", server="sensitive-server")
             (folder / "root.pem").chmod(0o444)
             shutil.copyfile(folder / "sensitive-server.pem", mount / "server.pem")
         if "otlp" in features:

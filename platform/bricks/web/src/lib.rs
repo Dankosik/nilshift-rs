@@ -23,7 +23,9 @@ const NO_STORE: (header::HeaderName, &str) = (header::CACHE_CONTROL, "no-store")
 #[derive(Clone, Copy)]
 pub struct BodyLimit(pub usize);
 
-pub struct Json<T>(pub T);
+pub struct JsonObject<T>(pub T);
+
+pub struct JsonResponse<T>(pub T);
 
 pub enum Problem {
     InvalidRequest,
@@ -75,7 +77,7 @@ impl IntoResponse for Problem {
     }
 }
 
-impl<T: Serialize> IntoResponse for Json<T> {
+impl<T: Serialize> IntoResponse for JsonResponse<T> {
     fn into_response(self) -> Response {
         let Ok(body) = serde_json::to_vec(&self.0) else {
             return Problem::Internal.into_response();
@@ -84,7 +86,7 @@ impl<T: Serialize> IntoResponse for Json<T> {
     }
 }
 
-impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for Json<T> {
+impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for JsonObject<T> {
     type Rejection = Problem;
 
     async fn from_request(request: Request, _: &S) -> Result<Self, Problem> {

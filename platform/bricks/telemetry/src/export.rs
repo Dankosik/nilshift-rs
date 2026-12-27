@@ -28,6 +28,9 @@ use x509_parser::parse_x509_certificate;
 
 use crate::{Providers, TELEMETRY_TARGET, Telemetry, service_resource};
 
+const OTLP_PROTOCOL: Protocol = Protocol::HttpJson;
+const OTLP_CONTENT_TYPE: &str = "application/json";
+
 #[derive(Debug)]
 pub enum ExportError {
     Endpoint,
@@ -133,7 +136,7 @@ fn configure_http_exporter<B: WithExportConfig + WithHttpConfig>(
     timeout: Duration,
 ) -> B {
     builder
-        .with_protocol(Protocol::HttpJson)
+        .with_protocol(OTLP_PROTOCOL)
         .with_endpoint(endpoint)
         .with_http_client(client)
         .with_timeout(timeout)
@@ -209,7 +212,7 @@ impl HttpClient for CollectorClient {
         request.headers_mut().clear();
         request.headers_mut().insert(
             header::CONTENT_TYPE,
-            header::HeaderValue::from_static("application/json"),
+            header::HeaderValue::from_static(OTLP_CONTENT_TYPE),
         );
         let client = self.client.clone();
         self.runtime

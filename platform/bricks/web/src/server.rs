@@ -70,13 +70,7 @@ impl Limits {
             withdraw,
             drain,
         } = self;
-        let durations = [
-            header_timeout,
-            request_timeout,
-            write_timeout,
-            idle_timeout,
-            drain,
-        ];
+        let durations = [header_timeout, request_timeout, write_timeout, idle_timeout];
         let handshake = match transport {
             Transport::Loopback => None,
             #[cfg(feature = "tls")]
@@ -91,6 +85,7 @@ impl Limits {
                 .into_iter()
                 .chain(handshake)
                 .any(|d| d.is_zero() || now.checked_add(d).is_none())
+            || drain.is_zero()
             || now
                 .checked_add(withdraw)
                 .and_then(|start| start.checked_add(drain))

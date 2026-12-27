@@ -12,7 +12,9 @@ use tokio::{
     sync::{Notify, oneshot},
     time::{Instant, timeout},
 };
-use web::{InvalidLimits, Json, Limits, Problem, Server, ServerError, Transport};
+use web::{
+    InvalidLimits, JsonObject, JsonResponse, Limits, Problem, Server, ServerError, Transport,
+};
 
 const WAIT: Duration = Duration::from_secs(5);
 
@@ -78,6 +80,28 @@ fn problem(response: &str, status: u16, code: &str) {
 }
 
 #[tokio::test]
+async fn json_requests_require_an_object_but_responses_can_be_arrays() {
+    let app = Router::new().route(
+        "/wrap",
+        post(|JsonObject(value): JsonObject<Value>| async move { JsonResponse([value]) }),
+    );
+    run(app, limits(), async |addr, stop| {
+        let headers = "POST /wrap HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n";
+        let array = send(addr, &format!("{headers}[]")).await;
+        problem(&reply(array, 400).await, 400, "invalid_request");
+        let object = send(addr, &format!("{headers}{{}}")).await;
+        let response = reply(object, 200).await;
+        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(headers.contains("content-type: application/json"));
+        assert!(headers.contains("cache-control: no-store"));
+        assert_eq!(body, "[{}]");
+        stop.send(Instant::now()).unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn admission_precedes_extraction_across_routes_and_recovers_on_disconnect() {
     let entered = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
@@ -95,7 +119,7 @@ async fn admission_precedes_extraction_across_routes_and_recovers_on_disconnect(
         )
         .route(
             "/parse",
-            post(|Json(value): Json<Value>| async move { Json(value) }),
+            post(|JsonObject(value): JsonObject<Value>| async move { JsonResponse(value) }),
         );
     run(app, limits(), async |addr, stop| {
         let hold = "GET /hold HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
@@ -151,6 +175,8 @@ async fn probes_reserve_only_exact_paths_and_never_serve_a_head_body() {
 
 #[tokio::test]
 async fn impossible_limits_and_plaintext_outside_loopback_are_rejected() {
+    let long_phase = Duration::MAX / 3;
+    assert!(Instant::now().checked_add(long_phase).is_some());
     for invalid in [
         Limits {
             max_connections: 0,
@@ -166,6 +192,19 @@ async fn impossible_limits_and_plaintext_outside_loopback_are_rejected() {
         },
         Limits {
             withdraw: Duration::MAX,
+            ..limits()
+        },
+        Limits {
+            drain: Duration::ZERO,
+            ..limits()
+        },
+        Limits {
+            drain: Duration::MAX,
+            ..limits()
+        },
+        Limits {
+            withdraw: long_phase,
+            drain: long_phase,
             ..limits()
         },
     ] {
@@ -195,7 +234,7 @@ async fn impossible_limits_and_plaintext_outside_loopback_are_rejected() {
 async fn body_read_and_processing_fail_with_distinct_statuses_and_release_capacity() {
     let app = Router::new().route(
         "/parse",
-        post(|Json(_): Json<Value>| async { std::future::pending::<()>().await }),
+        post(|JsonObject(_): JsonObject<Value>| async { std::future::pending::<()>().await }),
     );
     let limits = Limits {
         request_timeout: Duration::from_millis(300),

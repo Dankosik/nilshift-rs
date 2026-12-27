@@ -44,7 +44,7 @@ use std::{num::NonZeroU16, process::ExitCode};
 
 use axum::{Router, extract::State, routing::post};
 use serde::{Deserialize, Serialize};
-use web::Json;
+use web::{JsonObject, JsonResponse};
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -63,8 +63,11 @@ struct Preview {
     result: i64,
 }
 
-async fn scale(State(settings): State<Settings>, Json(input): Json<Input>) -> Json<Preview> {
-    Json(Preview {
+async fn scale(
+    State(settings): State<Settings>,
+    JsonObject(input): JsonObject<Input>,
+) -> JsonResponse<Preview> {
+    JsonResponse(Preview {
         result: i64::from(input.value) * i64::from(settings.scale.get()),
     })
 }
@@ -82,7 +85,7 @@ fn main() -> ExitCode {
 
 The [web brick](../platform/bricks/web/README.md) provides bounded JSON extraction and problem responses. The default `serde_json` decoder for `i32` rejects `-0`. If your contract accepts the integer token `-0` and rejects decimal and exponent forms such as `-0.0` and `-0e0`, use a field deserializer that reads an `i128` and narrows it with `i32::try_from`.
 
-For one operation with a domain refusal, return `Result<Json<Preview>, web::Problem>` and choose `Problem::Custom { status, code }` with a fixed public code. For a different wire format, replace just that route's extractor, enforce the injected `web::BodyLimit` while reading and keep the same runner. The runner owns admission, diagnostics, transport, signals and shutdown. It provides no user authentication or durable effects.
+For one operation with a domain refusal, return `Result<JsonResponse<Preview>, web::Problem>` and choose `Problem::Custom { status, code }` with a fixed public code. For a different wire format, replace just that route's extractor, enforce the injected `web::BodyLimit` while reading and keep the same runner. The runner owns admission, diagnostics, transport, signals and shutdown. It provides no user authentication or durable effects.
 
 ## Run from the product root
 

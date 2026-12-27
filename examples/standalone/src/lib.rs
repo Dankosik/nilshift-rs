@@ -1,6 +1,6 @@
 use axum::{Router, routing::post};
 use serde::{Deserialize, Deserializer, Serialize};
-use web::Json;
+use web::{JsonObject, JsonResponse};
 
 pub fn router() -> Router {
     Router::new().route("/v1/double", post(double))
@@ -22,8 +22,8 @@ struct DoubleResponse {
     result: i64,
 }
 
-async fn double(Json(input): Json<DoubleRequest>) -> Json<DoubleResponse> {
-    Json(DoubleResponse {
+async fn double(JsonObject(input): JsonObject<DoubleRequest>) -> JsonResponse<DoubleResponse> {
+    JsonResponse(DoubleResponse {
         result: i64::from(input.value) * 2,
     })
 }

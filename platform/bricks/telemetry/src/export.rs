@@ -47,17 +47,7 @@ impl Telemetry {
         runtime: &Handle,
     ) -> Result<Self, ExportError> {
         let origin = collector_origin(endpoint)?;
-        let client = CollectorClient {
-            runtime: runtime.clone(),
-            client: Client::builder()
-                .https_only(true)
-                .tls_backend_preconfigured(collector_tls_config(ca)?)
-                .redirect(redirect::Policy::none())
-                .no_proxy()
-                .timeout(timeout)
-                .build()
-                .map_err(|_| ExportError::Initialization)?,
-        };
+        let client = CollectorClient::build(ca, timeout, runtime)?;
         let span_exporter = configure_http_exporter(
             SpanExporter::builder().with_http(),
             format!("{origin}/v1/traces"),
@@ -204,6 +194,22 @@ fn collector_tls_config(ca: &[u8]) -> Result<ClientConfig, ExportError> {
 struct CollectorClient {
     runtime: Handle,
     client: Client,
+}
+
+impl CollectorClient {
+    fn build(ca: &[u8], timeout: Duration, runtime: &Handle) -> Result<Self, ExportError> {
+        Ok(Self {
+            runtime: runtime.clone(),
+            client: Client::builder()
+                .https_only(true)
+                .tls_backend_preconfigured(collector_tls_config(ca)?)
+                .redirect(redirect::Policy::none())
+                .no_proxy()
+                .timeout(timeout)
+                .build()
+                .map_err(|_| ExportError::Initialization)?,
+        })
+    }
 }
 
 #[async_trait::async_trait]

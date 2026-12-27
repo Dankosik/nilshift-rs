@@ -8,7 +8,7 @@ layers:
 
 check: layers
     cargo fmt --all -- --check
-    cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+    CARGO_BUILD_WARNINGS=deny cargo clippy --locked --workspace --all-targets --all-features
     cargo test --locked --workspace
     shellcheck dev/*.sh
 

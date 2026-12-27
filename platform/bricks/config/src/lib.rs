@@ -262,10 +262,10 @@ impl<P> Config<P> {
                 if !is_loopback && listen.port() == 0 {
                     return Err(Error::invalid(Server::LISTEN_FIELD));
                 }
-                if certificate_file.as_os_str().is_empty() {
+                if certificate_file.is_empty() {
                     return Err(Error::invalid(Transport::CERTIFICATE_FILE_FIELD));
                 }
-                if private_key_file.as_os_str().is_empty() {
+                if private_key_file.is_empty() {
                     return Err(Error::invalid(Transport::PRIVATE_KEY_FILE_FIELD));
                 }
             }
@@ -274,7 +274,7 @@ impl<P> Config<P> {
             if otlp.endpoint.trim().is_empty() {
                 return Err(Error::invalid(Otlp::ENDPOINT_FIELD));
             }
-            if otlp.ca_file.as_os_str().is_empty() {
+            if otlp.ca_file.is_empty() {
                 return Err(Error::invalid(Otlp::CA_FILE_FIELD));
             }
         }

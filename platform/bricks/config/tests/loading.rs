@@ -52,7 +52,9 @@ fn local_profile_supplies_native_limits_and_budgets() {
     assert_eq!(config.server.request_timeout, Duration::from_secs(1));
     assert_eq!(config.server.write_timeout, Duration::from_millis(500));
     assert_eq!(config.server.idle_timeout, Duration::from_secs(30));
-    assert!(matches!(config.transport, Transport::Loopback {}));
+    let Transport::Loopback {} = config.transport else {
+        panic!("expected loopback transport");
+    };
     assert!(config.otlp.is_none());
     assert_eq!(config.shutdown.total_budget(), Duration::from_millis(3500));
 }
@@ -286,10 +288,10 @@ fn regular_file_limits_apply_to_configuration_and_binary_materials() {
     at_limit.resize(65536, b' ');
     assert!(standalone(&at_limit).is_ok());
     at_limit.push(b' ');
-    assert!(matches!(
-        standalone(at_limit),
-        Err(error) if error.class() == "too_large"
-    ));
+    let error = standalone(at_limit)
+        .err()
+        .expect("expected oversized config");
+    assert_eq!(error.class(), "too_large");
     with_file([0, 255], |path| {
         assert_eq!(read_regular_file(path, 2, "file").unwrap(), [0, 255]);
         let error = read_regular_file(path, 1, "file").unwrap_err();

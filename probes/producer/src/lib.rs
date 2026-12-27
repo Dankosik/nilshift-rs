@@ -56,7 +56,7 @@ impl Commands {
         timeout(Duration::from_secs(15), async {
             let mut result = Ok(());
             while let Some(done) = self.active.join_next().await {
-                result = result.and(done.map_err(Error::from).and_then(|task| task));
+                result = result.and(done.map_err(Error::from).flatten());
             }
             result
         })

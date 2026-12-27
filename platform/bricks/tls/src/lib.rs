@@ -76,17 +76,13 @@ fn check_leaf(leaf: &X509Certificate<'_>) -> Result<(), InvalidIdentity> {
         _ => false,
     });
 
-    if leaf.validity().is_valid()
+    (leaf.validity().is_valid()
         && has_server_name
         && leaf
             .iter_extensions()
             .all(|ext| ext.parsed_extension().error().is_none())
         && constraints.is_none_or(|ext| !ext.value.ca)
         && usage.is_none_or(|ext| ext.value.digital_signature())
-        && purpose.is_none_or(|ext| ext.value.server_auth)
-    {
-        Ok(())
-    } else {
-        Err(InvalidIdentity)
-    }
+        && purpose.is_none_or(|ext| ext.value.server_auth))
+    .ok_or(InvalidIdentity)
 }

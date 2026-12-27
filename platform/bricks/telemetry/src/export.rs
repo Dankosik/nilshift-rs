@@ -145,7 +145,7 @@ fn configure_http_exporter<B: WithExportConfig + WithHttpConfig>(
 }
 
 fn collector_origin(endpoint: &str) -> Result<String, ExportError> {
-    let endpoint = endpoint.strip_suffix('/').unwrap_or(endpoint);
+    let endpoint = endpoint.trim_suffix('/');
     let (scheme, authority) = endpoint.split_once("://").ok_or(ExportError::Endpoint)?;
     if !scheme.eq_ignore_ascii_case("https")
         || authority.contains(['@', '/', '\\', '?', '#'])
@@ -339,10 +339,7 @@ mod tests {
     #[test]
     fn collector_origin_requires_a_host_and_a_usable_port() {
         for endpoint in ["https://", "https://:4318", "https://example.test:0"] {
-            assert!(matches!(
-                collector_origin(endpoint),
-                Err(ExportError::Endpoint)
-            ));
+            std::assert_matches!(collector_origin(endpoint), Err(ExportError::Endpoint));
         }
         assert_eq!(
             collector_origin("HTTPS://EXAMPLE.test:443/").unwrap(),

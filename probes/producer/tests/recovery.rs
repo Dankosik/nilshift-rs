@@ -92,8 +92,7 @@ async fn disconnected_caller_does_not_cancel_commit_or_escape_drain() -> Result<
     let reply = commands.submit(102, Action::Confirm)?;
     wait_for(&pool, COMMIT_BLOCKED, 102).await?;
     drop(reply);
-    let drain = commands.drain();
-    tokio::pin!(drain);
+    let mut drain = std::pin::pin!(commands.drain());
     assert!(
         std::future::poll_fn(|cx| std::task::Poll::Ready(drain.as_mut().poll(cx)))
             .await

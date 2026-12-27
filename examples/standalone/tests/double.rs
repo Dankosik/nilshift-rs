@@ -243,7 +243,7 @@ async fn openapi_operation_matches_the_mounted_router() {
     assert!(operations.next().is_none());
     assert_eq!((path, method), ("/v1/double", "post"));
     assert_eq!(operation.operation_id.as_deref(), Some("double"));
-    assert!(matches!(operation.security.as_deref(), Some([])));
+    std::assert_matches!(operation.security.as_deref(), Some([]));
     let input = operation.request_body.as_ref().unwrap().as_item().unwrap();
     assert!(input.required);
     let example = input.content["application/json"].example.as_ref().unwrap();

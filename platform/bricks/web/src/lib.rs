@@ -101,7 +101,13 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for JsonObject<T> {
     async fn from_request(mut request: Request, state: &S) -> Result<Self, Problem> {
         let limit_bytes = validate_json_headers_and_get_body_limit(&request)?;
         DefaultBodyLimit::max(limit_bytes).apply(&mut request);
-        let bytes = Bytes::from_request(request, state).await?;
+        let bytes = {
+            let _reading = request
+                .extensions_mut()
+                .remove::<admission::JsonUpload>()
+                .map(admission::JsonUpload::reading);
+            Bytes::from_request(request, state).await?
+        };
         if !bytes.trim_ascii_start().starts_with(b"{") {
             return Err(Problem::InvalidRequest);
         }
@@ -138,36 +144,22 @@ fn has_supported_json_headers(headers: &HeaderMap) -> bool {
     if types.next().is_some() || headers.contains_key(header::CONTENT_ENCODING) {
         return false;
     }
-    if value.as_bytes().eq_ignore_ascii_case(JSON.as_bytes()) {
-        return true;
-    }
     let Ok(value) = value.to_str() else {
         return false;
     };
-    let mut parts = value.split(';').map(|part| part.trim_matches([' ', '\t']));
-    if !parts
-        .next()
-        .is_some_and(|kind| kind.as_bytes().eq_ignore_ascii_case(JSON.as_bytes()))
-    {
+    let Ok(media) = mediatype::MediaType::parse(value) else {
+        return false;
+    };
+    use mediatype::names::{APPLICATION, CHARSET, JSON};
+    if media.ty != APPLICATION || media.subty != JSON || media.suffix.is_some() {
         return false;
     }
-    let mut parameters = parts.filter(|part| !part.is_empty());
-    let Some(parameter) = parameters.next() else {
-        return true;
-    };
-    let Some((name, value)) = parameter.split_once('=') else {
-        return false;
-    };
-    parameters.next().is_none() && name.eq_ignore_ascii_case("charset") && is_utf8(value)
-}
-
-fn is_utf8(value: &str) -> bool {
-    let quoted = value.strip_circumfix('"', '"');
-    let mut bytes = quoted.unwrap_or(value).bytes();
-    let decoded = std::iter::from_fn(move || match bytes.next()? {
-        b'\\' if quoted.is_some() => Some(bytes.next().unwrap_or(b'\\')),
-        byte => Some(byte),
-    })
-    .map(|byte| byte.to_ascii_lowercase());
-    decoded.clone().eq(b"utf-8".iter().copied()) || decoded.eq(b"csutf8".iter().copied())
+    match media.params.as_ref() {
+        [] => true,
+        [(name, value)] if *name == CHARSET => {
+            let charset = value.unquoted_str();
+            charset.eq_ignore_ascii_case("utf-8") || charset.eq_ignore_ascii_case("csutf8")
+        }
+        _ => false,
+    }
 }

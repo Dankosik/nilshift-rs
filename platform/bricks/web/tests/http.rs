@@ -184,9 +184,9 @@ async fn admission_precedes_extraction_across_routes_and_recovers_on_disconnect(
         let hold = "GET /hold HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
         let first = send(addr, hold).await;
         entered.notified().await;
-        let malformed = send(addr, "POST /parse HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 1\r\n\r\n!").await;
+        let malformed = send(addr, "POST /parse HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 1\r\n\r\n!").await;
         problem(&reply(malformed, 503).await, 503, "unavailable");
-        request(addr, "GET /readyz", 503).await;
+        request(addr, "GET /readyz", 200).await;
         request(addr, "GET /livez", 200).await;
         release.notify_one();
         reply(first, 200).await;
@@ -196,7 +196,7 @@ async fn admission_precedes_extraction_across_routes_and_recovers_on_disconnect(
         drop(second);
         timeout(Duration::from_secs(1), async {
             loop {
-                let mut socket = send(addr, "GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await;
+                let mut socket = send(addr, "POST /parse HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await;
                 let mut text = String::new();
                 socket.read_to_string(&mut text).await.unwrap();
                 if text.starts_with("HTTP/1.1 200 ") { break }
@@ -331,7 +331,7 @@ async fn a_handler_that_ignores_a_complete_upload_cannot_blame_the_client() {
     run(app, limits, async |addr, stop| {
         let socket = send(
             addr,
-            "POST /pending HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\n\r\nx",
+            "POST /pending HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 1\r\n\r\nx",
         )
         .await;
         problem(&reply(socket, 503).await, 503, "unavailable");
@@ -391,8 +391,7 @@ async fn body_read_and_processing_fail_with_distinct_statuses_and_release_capaci
                 reply(socket, status).await
             };
             problem(&response, status, code);
-            assert!(response.contains("connection: close"));
-            request(addr, "GET /readyz", 200).await;
+            request(addr, "POST /parse", 415).await;
         }
         stop.send(Instant::now()).unwrap();
     }).await.unwrap();
@@ -406,6 +405,42 @@ async fn headers(socket: &mut BufReader<TcpStream>, status: u16) {
         line.clear();
         assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
     }
+}
+
+#[tokio::test]
+async fn buffered_rejected_body_is_consumed_before_the_next_request() {
+    let app = Router::new().route("/parse", post(|_: JsonObject<Value>| async {}));
+    run(app, limits(), async |addr, stop| {
+        let requests = concat!(
+            "POST /parse HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain\r\nContent-Length: 4\r\n\r\njunk",
+            "GET /livez HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        let responses = reply(send(addr, requests).await, 415).await;
+        let (rejection, _) = responses.split_once("HTTP/1.1 200 OK\r\n").unwrap();
+        problem(rejection, 415, "unsupported_media_type");
+        stop.send(Instant::now()).unwrap();
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn custom_readers_own_upload_timeout_classification() {
+    let app = Router::new().route("/raw", post(|_: axum::body::Bytes| async {}));
+    let limits = Limits {
+        request_timeout: Duration::from_millis(100),
+        ..limits()
+    };
+    run(app, limits, async |addr, stop| {
+        let socket = send(
+            addr,
+            "POST /raw HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\nx",
+        )
+        .await;
+        problem(&reply(socket, 503).await, 503, "unavailable");
+        request(addr, "POST /raw", 200).await;
+        stop.send(Instant::now()).unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

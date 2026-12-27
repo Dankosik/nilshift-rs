@@ -112,7 +112,6 @@ async fn only_json_with_optional_utf8_is_supported() {
         "Application/JSON; CHARSET=Utf-8",
         r#"application/json;charset="UTF-8""#,
         "application/json; charset=utf-8 ;",
-        "application/json;; charset=UTF-8",
         r#"application/json; charset="UT\F-8""#,
         "application/json; charset=csUTF8",
     ] {
@@ -134,6 +133,8 @@ async fn only_json_with_optional_utf8_is_supported() {
         Request::post("/v1/double").header(header::CONTENT_TYPE, "application/problem+json"),
         Request::post("/v1/double").header(header::CONTENT_TYPE, "application/jsonx"),
         Request::post("/v1/double").header(header::CONTENT_TYPE, "application/json; charset"),
+        Request::post("/v1/double")
+            .header(header::CONTENT_TYPE, "application/json;; charset=UTF-8"),
         Request::post("/v1/double").header(
             header::CONTENT_TYPE,
             r#"application/json; charset="utf;-8""#,

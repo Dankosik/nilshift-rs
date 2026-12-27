@@ -121,6 +121,10 @@ impl Outcome {
                     Err(ServerError::DrainTimeout) => {
                         (StopOutcome::DrainTimeout, ExitCode::FAILURE)
                     }
+                    Err(ServerError::DrainTimeoutAfterListenerFailure(kind)) => (
+                        StopOutcome::DrainTimeoutAfterListenerFailure(kind),
+                        ExitCode::FAILURE,
+                    ),
                     Err(ServerError::Listener(kind)) => {
                         (StopOutcome::ListenerFailed(kind), ExitCode::FAILURE)
                     }
@@ -149,11 +153,18 @@ fn process<P>(
     let Ok(diagnostics) = telemetry::install() else {
         return ExitCode::FAILURE;
     };
-    let (exit, end) = match run_server(service, load, router) {
-        Ok(done) => (done.outcome.report(service), done.diagnostics_deadline),
-        Err(error) => {
+    let run = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+        run_server(service, load, router)
+    }));
+    let (exit, end) = match run {
+        Ok(Ok(done)) => (done.outcome.report(service), done.diagnostics_deadline),
+        Ok(Err(error)) => {
             let exit = Outcome::StartupFailed(error).report(service);
             (exit, Instant::now() + Duration::from_millis(100))
+        }
+        Err(payload) => {
+            diagnostics.shutdown(std::time::Instant::now() + Duration::from_millis(100));
+            panic::resume_unwind(payload)
         }
     };
     diagnostics.shutdown(end.into_std());

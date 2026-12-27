@@ -10,7 +10,7 @@ workspace = true
 [features]
 otlp = [
     "dep:async-trait", "dep:opentelemetry-http", "dep:opentelemetry-otlp",
-    "dep:reqwest", "dep:rustls", "dep:tokio", "dep:x509-parser",
+    "dep:reqwest", "dep:rustls", "dep:serde_json", "dep:tokio", "dep:x509-parser",
     "opentelemetry/metrics", "opentelemetry_sdk/metrics",
 ]
 
@@ -20,6 +20,7 @@ opentelemetry-http = { workspace = true, optional = true, features = ["reqwest"]
 opentelemetry-otlp = { workspace = true, optional = true, features = ["http-json"] }
 reqwest = { workspace = true, optional = true, features = ["rustls-no-provider"] }
 rustls = { workspace = true, optional = true, features = ["aws_lc_rs", "std"] }
+serde_json = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 x509-parser = { workspace = true, optional = true }
 axum = { workspace = true, features = ["matched-path"] }

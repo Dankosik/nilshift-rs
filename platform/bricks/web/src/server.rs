@@ -45,6 +45,7 @@ pub enum ServerError {
     NonLoopback,
     Listener(io::ErrorKind),
     DrainTimeout,
+    DrainTimeoutAfterListenerFailure(io::ErrorKind),
 }
 
 pub struct Server {
@@ -75,8 +76,18 @@ impl Limits {
             Transport::Loopback => None,
             #[cfg(feature = "tls")]
             Transport::Tls {
-                handshake_timeout, ..
-            } => Some(*handshake_timeout),
+                config,
+                handshake_timeout,
+            } => {
+                if config
+                    .alpn_protocols
+                    .iter()
+                    .any(|protocol| protocol != b"http/1.1")
+                {
+                    return Err(InvalidLimits);
+                }
+                Some(*handshake_timeout)
+            }
         };
         if max_connections == 0
             || max_body_bytes == 0
@@ -164,10 +175,10 @@ impl Server {
             sleep_until(deadline).await;
             deadline
         });
-        let (drain_budget_origin, outcome) = loop {
+        let (drain_budget_origin, listener_error) = loop {
             let accepted = tokio::select! {
                 biased;
-                deadline = &mut withdrawal => break (deadline, Ok(())),
+                deadline = &mut withdrawal => break (deadline, None),
                 _ = connections.join_next(), if !connections.is_empty() => continue,
                 result = listener.accept(), if connections.len() < max_connections => result,
             };
@@ -193,19 +204,32 @@ impl Server {
                 }
                 Err(error) => {
                     request_slots.close();
-                    break (Instant::now(), Err(ServerError::Listener(error.kind())));
+                    break (Instant::now(), Some(error.kind()));
                 }
             }
         };
         drop(listener);
         drop(drain_tx);
-        timeout_at(drain_budget_origin + drain, async {
-            while connections.join_next().await.is_some() {}
-        })
-        .await
-        .map_err(|_| ServerError::DrainTimeout)?;
-        outcome
+        let deadline = drain_budget_origin + drain;
+        if !drained_by(connections, deadline).await {
+            return Err(listener_error.map_or(
+                ServerError::DrainTimeout,
+                ServerError::DrainTimeoutAfterListenerFailure,
+            ));
+        }
+        listener_error.map_or(Ok(()), |kind| Err(ServerError::Listener(kind)))
     }
+}
+
+async fn drained_by(mut connections: JoinSet<Instant>, deadline: Instant) -> bool {
+    while !connections.is_empty() {
+        match timeout_at(deadline, connections.join_next()).await {
+            Ok(Some(Ok(finished))) if finished >= deadline => return false,
+            Err(_) => return false,
+            _ => {}
+        }
+    }
+    true
 }
 
 async fn connection(
@@ -214,7 +238,7 @@ async fn connection(
     transport: Transport,
     timeouts: Http1Timeouts,
     drain_rx: watch::Receiver<()>,
-) {
+) -> Instant {
     match transport {
         Transport::Loopback => http1::serve(socket, app, timeouts, drain_rx).await,
         #[cfg(feature = "tls")]
@@ -224,15 +248,35 @@ async fn connection(
         } => {
             let mut drain_rx = drain_rx;
             let acceptor = tokio_rustls::TlsAcceptor::from(config);
-            let handshake = tokio::time::timeout(handshake_timeout, acceptor.accept(socket));
+            let deadline = Instant::now() + handshake_timeout;
+            let handshake = timeout_at(deadline, acceptor.accept(socket));
             tokio::select! {
                 _ = drain_rx.changed() => {}
                 result = handshake => {
-                    if let Ok(Ok(stream)) = result {
+                    if let Ok(Ok(stream)) = result && Instant::now() < deadline {
                         http1::serve(stream, app, timeouts, drain_rx).await;
                     }
                 }
             }
+        }
+    }
+    Instant::now()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn drain_uses_completion_time_even_when_the_supervisor_resumes_late() {
+        let cutoff = Instant::now();
+        for (finished, expected) in [(cutoff - Duration::from_millis(1), true), (cutoff, false)] {
+            let mut connections = JoinSet::new();
+            let task = connections.spawn(async move { finished });
+            while !task.is_finished() {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(drained_by(connections, cutoff).await, expected);
         }
     }
 }

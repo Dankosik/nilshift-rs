@@ -228,9 +228,9 @@ async fn request_spans_preserve_only_the_supported_method_labels() {
     let router = Router::new().fallback(|| async { StatusCode::NO_CONTENT });
     let app = telemetry::Telemetry::local("example").observe(router, |_| false);
     let methods = [
-        "GET", "POST", "HEAD", "OPTIONS", "PUT", "PATCH", "DELETE", "CONNECT", "TRACE",
+        "GET", "POST", "HEAD", "OPTIONS", "PUT", "PATCH", "DELETE", "CONNECT", "TRACE", "QUERY",
     ];
-    for method in methods.into_iter().chain(["QUERY", "get"]) {
+    for method in methods.into_iter().chain(["CUSTOM", "get"]) {
         let mut req = request(None);
         *req.method_mut() = method.parse().unwrap();
         app.clone().oneshot(req).await.unwrap();

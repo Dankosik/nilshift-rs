@@ -1,7 +1,7 @@
 use std::fmt;
 
 use rustls::pki_types::{
-    CertificateDer, PrivateKeyDer,
+    CertificateDer, DnsName, PrivateKeyDer,
     pem::{PemObject, SectionKind},
 };
 use rustls::{ServerConfig, crypto::aws_lc_rs, version::TLS13};
@@ -19,6 +19,10 @@ impl fmt::Display for InvalidIdentity {
 impl std::error::Error for InvalidIdentity {}
 
 pub fn server_config(chain_pem: &[u8], key_pem: &[u8]) -> Result<ServerConfig, InvalidIdentity> {
+    let certificates = pem_sections(chain_pem)?;
+    if pem_sections(key_pem)? != 1 {
+        return Err(InvalidIdentity);
+    }
     let mut chain = Vec::new();
     for section in <(SectionKind, Vec<u8>)>::pem_slice_iter(chain_pem) {
         let Ok((SectionKind::Certificate, der)) = section else {
@@ -31,6 +35,9 @@ pub fn server_config(chain_pem: &[u8], key_pem: &[u8]) -> Result<ServerConfig, I
             check_leaf(&cert)?;
         }
         chain.push(CertificateDer::from(der));
+    }
+    if chain.len() != certificates {
+        return Err(InvalidIdentity);
     }
 
     let mut keys = <(SectionKind, Vec<u8>)>::pem_slice_iter(key_pem);
@@ -49,6 +56,21 @@ pub fn server_config(chain_pem: &[u8], key_pem: &[u8]) -> Result<ServerConfig, I
     Ok(config)
 }
 
+fn pem_sections(input: &[u8]) -> Result<usize, InvalidIdentity> {
+    let text = str::from_utf8(input).map_err(|_| InvalidIdentity)?;
+    Ok(text.matches("-----BEGIN ").count())
+}
+
+fn usable_dns_name(name: &str) -> bool {
+    if name.ends_with('.') {
+        return false;
+    }
+    match name.strip_prefix("*.") {
+        Some(suffix) => suffix.contains('.') && DnsName::try_from(format!("a.{suffix}")).is_ok(),
+        None => DnsName::try_from(name).is_ok(),
+    }
+}
+
 fn check_leaf(leaf: &X509Certificate<'_>) -> Result<(), InvalidIdentity> {
     let constraints = leaf.basic_constraints().map_err(|_| InvalidIdentity)?;
     let usage = leaf.key_usage().map_err(|_| InvalidIdentity)?;
@@ -58,7 +80,7 @@ fn check_leaf(leaf: &X509Certificate<'_>) -> Result<(), InvalidIdentity> {
         .map_err(|_| InvalidIdentity)?
         .ok_or(InvalidIdentity)?;
     let has_server_name = names.value.general_names.iter().any(|name| match name {
-        GeneralName::DNSName(name) => !name.is_empty(),
+        GeneralName::DNSName(name) => usable_dns_name(name),
         GeneralName::IPAddress(bytes) => matches!(bytes.len(), 4 | 16),
         _ => false,
     });

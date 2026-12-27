@@ -111,6 +111,10 @@ async fn only_json_with_optional_utf8_is_supported() {
         "application/json;\tcharset=utf-8",
         "Application/JSON; CHARSET=Utf-8",
         r#"application/json;charset="UTF-8""#,
+        "application/json; charset=utf-8 ;",
+        "application/json;; charset=UTF-8",
+        r#"application/json; charset="UT\F-8""#,
+        "application/json; charset=csUTF8",
     ] {
         let request = Request::post("/v1/double?value=7")
             .header(header::CONTENT_TYPE, media)
@@ -130,6 +134,14 @@ async fn only_json_with_optional_utf8_is_supported() {
         Request::post("/v1/double").header(header::CONTENT_TYPE, "application/problem+json"),
         Request::post("/v1/double").header(header::CONTENT_TYPE, "application/jsonx"),
         Request::post("/v1/double").header(header::CONTENT_TYPE, "application/json; charset"),
+        Request::post("/v1/double").header(
+            header::CONTENT_TYPE,
+            r#"application/json; charset="utf;-8""#,
+        ),
+        Request::post("/v1/double")
+            .header(header::CONTENT_TYPE, "application/json; charset =utf-8"),
+        Request::post("/v1/double")
+            .header(header::CONTENT_TYPE, "application/json; charset=;utf-8"),
         Request::post("/v1/double")
             .header(header::CONTENT_TYPE, "application/json; charset=latin1"),
         Request::post("/v1/double").header(header::CONTENT_TYPE, "application/json; foo=bar"),

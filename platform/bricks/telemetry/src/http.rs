@@ -53,7 +53,9 @@ impl Telemetry {
         #[cfg(feature = "otlp")]
         let (traces, metrics) = match &self.providers {
             Providers::Local(traces) => (traces, None),
-            Providers::Otlp { traces, metrics } => (traces, Some(metrics)),
+            Providers::Otlp {
+                traces, metrics, ..
+            } => (traces, Some(metrics)),
         };
         let tracer = traces.tracer("telemetry");
         #[cfg(feature = "otlp")]
@@ -126,6 +128,7 @@ fn method_label(method: &Method) -> &'static str {
         Method::DELETE => "DELETE",
         Method::CONNECT => "CONNECT",
         Method::TRACE => "TRACE",
+        Method::QUERY => "QUERY",
         _ => "_OTHER",
     }
 }

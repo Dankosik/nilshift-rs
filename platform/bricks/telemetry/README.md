@@ -12,9 +12,7 @@ The cleanup budget starts when the runtime's server block returns, including whe
 
 The runner reserves the last 10% of the remaining time, up to 20 ms, for local logs. If startup fails before the runner enters the server block, diagnostics gets up to 100 ms after the failure event. A blocked write can outlive that wait. Process exit ends the worker and any remaining lines can be lost.
 
-The `stopped` event reports `accept_failed` when the loopback address lookup fails or when draining completes after a terminal accept error. If draining times out after an accept error, `drain_timeout` takes precedence and the event omits `io_error_kind`.
-
-Only `accept_failed` includes `io_error_kind`. Its value is the Rust debug name of the I/O error category and can change with the toolchain. Use `outcome` for stable queries.
+The `stopped` event reports `accept_failed` when the loopback address lookup fails or when draining completes after a terminal accept error. If draining times out after an accept error, the outcome is `drain_timeout`. Both paths retain the initiating `io_error_kind`. Its value is the Rust debug name of the I/O error category and can change with the toolchain. Use `outcome` for stable queries.
 
 Use fixed service names, outcome codes and route templates. Before configuration loads, `startup_failed` accepts a stable failure class and an optional known field name. Never pass an input value, path, parser message or panic payload. The subscriber accepts only the `telemetry` and `service` targets. Service authors own every field and message they emit, including fields on nested spans. Use native events such as `tracing::info!(target: "service", outcome = "accepted")`. The formatter does no content scrubbing.
 
@@ -41,4 +39,8 @@ OTLP/HTTP JSON goes to `/v1/traces` and `/v1/metrics`. The SDK merges environmen
 
 The batch processor queues 256 spans, exports up to 64 at once and drops excess spans. Metrics aggregate separately. The duration histogram records seconds through response creation. The failure counter includes 4xx and 5xx responses, with `outcome=admission_rejected` for capacity and withdrawal refusals. Each send has a timeout and no OTLP retries. Loss or delay at the collector leaves admission and readiness unchanged.
 
-Both SDK shutdown calls run concurrently on blocking threads. They share the time before the local log reserve with runtime shutdown. An incomplete shutdown can lose observations and emits one `export_shutdown_incomplete` warning. Its `reason` field is `deadline` when the shared wait expires before both results are available. When both tasks finish, `traces_failed`, `metrics_failed` or `both_failed` identifies which shutdown calls or task joins failed. A clean shutdown cannot prove delivery.
+Check `export_failed` for individual send failures, including final batches. The event names the signal and a bounded reason (`transport`, `http_status`, `invalid_response` or `partial_success`). Collector messages and response bodies stay out of service logs. A collector can reject a trace batch even when the SDK returns success from its shutdown call.
+
+Both SDK shutdown calls run concurrently on blocking threads. They share the time before the local log reserve with runtime shutdown. The SDK metric reader also caps its own shutdown wait at five seconds. The adapter stops starting sends at the shared cutoff even when a caller keeps the runtime alive. A send already in progress can outlive that wait.
+
+An incomplete SDK shutdown emits one `export_shutdown_incomplete` warning. Its `reason` field is `deadline` when the shared wait expires. Otherwise `traces_failed`, `metrics_failed` or `both_failed` identifies which shutdown calls or task joins failed. A clean shutdown cannot prove delivery.

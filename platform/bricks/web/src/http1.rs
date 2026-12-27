@@ -5,8 +5,15 @@ use std::{
     time::Duration,
 };
 
-use axum::Router;
-use hyper::{server::conn::http1::Builder, service::service_fn};
+use axum::{
+    Router,
+    body::{Body, Bytes},
+};
+use hyper::{
+    body::{Body as HttpBody, Frame, SizeHint},
+    server::conn::http1::Builder,
+    service::service_fn,
+};
 use hyper_util::rt::TokioIo;
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
@@ -37,9 +44,14 @@ pub(super) async fn serve(
     };
     let service = service_fn(|request| async {
         phase_tx.send_replace(Phase::Processing);
-        let response = app.clone().oneshot(request).await;
-        phase_tx.send_replace(Phase::Writing(Instant::now() + timeouts.write_timeout));
-        response
+        let response = app.clone().oneshot(request).await?;
+        let deadline = Instant::now() + timeouts.write_timeout;
+        phase_tx.send_replace(Phase::Writing(deadline));
+        Ok::<_, std::convert::Infallible>(response.map(|body| WritingBody {
+            body,
+            phase: phase_tx.clone(),
+            deadline,
+        }))
     });
     let connection = Builder::new()
         .header_read_timeout(None)
@@ -65,7 +77,40 @@ enum Phase {
     Headers(Instant),
     Processing,
     Writing(Instant),
+    Flushing(Instant),
     Idle(Instant),
+}
+
+struct WritingBody {
+    body: Body,
+    phase: watch::Sender<Phase>,
+    deadline: Instant,
+}
+
+impl Drop for WritingBody {
+    fn drop(&mut self) {
+        self.phase.send_replace(Phase::Flushing(self.deadline));
+    }
+}
+
+impl HttpBody for WritingBody {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
+        Pin::new(&mut self.body).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
 }
 
 struct PhaseTrackingStream<'a, T> {
@@ -79,7 +124,10 @@ async fn watch_phase_deadlines(mut phase_rx: watch::Receiver<Phase>) {
         let phase = *phase_rx.borrow_and_update();
         let changed = match phase {
             Phase::Processing => phase_rx.changed().await,
-            Phase::Headers(until) | Phase::Writing(until) | Phase::Idle(until) => {
+            Phase::Headers(until)
+            | Phase::Writing(until)
+            | Phase::Flushing(until)
+            | Phase::Idle(until) => {
                 tokio::select! {
                     biased;
                     result = phase_rx.changed() => result,
@@ -121,7 +169,9 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for PhaseTrackingStream<'_, T> {
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let result = Pin::new(&mut self.stream).poll_flush(cx);
-        if result.is_ready() && matches!(*self.phase_tx.borrow(), Phase::Writing(_)) {
+        if matches!(result, Poll::Ready(Ok(())))
+            && matches!(*self.phase_tx.borrow(), Phase::Flushing(_))
+        {
             self.phase_tx
                 .send_replace(Phase::Idle(Instant::now() + self.timeouts.idle_timeout));
         }
@@ -130,5 +180,48 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for PhaseTrackingStream<'_, T> {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{body::Body, http::header, routing::get};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+
+    #[tokio::test]
+    async fn intermediate_flush_does_not_end_the_write_budget() {
+        let app = Router::new().route(
+            "/",
+            get(|| async {
+                let chunks = [vec![1u8; 512 * 1024], vec![2u8; 1024 * 1024]];
+                let length = chunks.iter().map(Vec::len).sum::<usize>();
+                let body =
+                    Body::from_stream(futures_util::stream::iter(chunks.map(Ok::<_, io::Error>)));
+                ([(header::CONTENT_LENGTH, length.to_string())], body)
+            }),
+        );
+        let timeouts = Http1Timeouts {
+            header_timeout: Duration::from_secs(5),
+            write_timeout: Duration::from_millis(100),
+            idle_timeout: Duration::from_secs(5),
+        };
+        let (mut client, server) = duplex(1024 * 1024);
+        let (_drain, receiver) = watch::channel(());
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            serve(server, app, timeouts, receiver),
+        )
+        .await
+        .unwrap();
+        let mut partial = Vec::new();
+        client.read_to_end(&mut partial).await.unwrap();
+        assert!(partial.starts_with(b"HTTP/1.1 200 "));
+        assert_eq!(partial.len(), 1024 * 1024);
+        assert_eq!(partial.last(), Some(&2));
     }
 }

@@ -1,6 +1,9 @@
-use std::time::Duration;
+use std::{
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
-use axum::http::header;
+use axum::http::{StatusCode, header};
 use opentelemetry_http::{Bytes, HttpClient, HttpError, Request, Response};
 use opentelemetry_otlp::{
     MetricExporter, Protocol, RetryPolicy, SpanExporter, WithExportConfig, WithHttpConfig,
@@ -14,7 +17,7 @@ use rustls::{
     ClientConfig, RootCertStore,
     crypto::aws_lc_rs,
     pki_types::{
-        CertificateDer,
+        CertificateDer, ServerName,
         pem::{PemObject, SectionKind},
     },
     version::TLS13,
@@ -47,7 +50,8 @@ impl Telemetry {
         runtime: &Handle,
     ) -> Result<Self, ExportError> {
         let origin = collector_origin(endpoint)?;
-        let client = CollectorClient::build(ca, timeout, runtime)?;
+        let client = CollectorClient::build(service, ca, timeout, runtime)?;
+        let deadline = client.deadline.clone();
         let span_exporter = configure_http_exporter(
             SpanExporter::builder().with_http(),
             format!("{origin}/v1/traces"),
@@ -87,16 +91,25 @@ impl Telemetry {
             .build();
         Ok(Self {
             service,
-            providers: Providers::Otlp { traces, metrics },
+            providers: Providers::Otlp {
+                traces,
+                metrics,
+                deadline,
+            },
         })
     }
 
     pub async fn shutdown(self, deadline: Instant) {
         let Self { service, providers } = self;
-        let (traces, metrics) = match providers {
-            Providers::Local(_) => return,
-            Providers::Otlp { traces, metrics } => (traces, metrics),
+        let Providers::Otlp {
+            traces,
+            metrics,
+            deadline: cutoff,
+        } = providers
+        else {
+            return;
         };
+        cutoff.get_or_init(|| deadline);
         let traces_shutdown = spawn_blocking(move || {
             traces.shutdown_with_timeout(deadline.saturating_duration_since(Instant::now()))
         });
@@ -104,6 +117,7 @@ impl Telemetry {
         let shutdown = async { tokio::join!(traces_shutdown, metrics_shutdown) };
         let reason = match timeout_at(deadline, shutdown).await {
             Err(_) => "deadline",
+            Ok(_) if Instant::now() >= deadline => "deadline",
             Ok((ref traces, ref metrics)) => {
                 let traces_ok = matches!(traces, Ok(Ok(())));
                 let metrics_ok = matches!(metrics, Ok(Ok(())));
@@ -135,16 +149,17 @@ fn configure_http_exporter<B: WithExportConfig + WithHttpConfig>(
 
 fn collector_origin(endpoint: &str) -> Result<String, ExportError> {
     let endpoint = endpoint.strip_suffix('/').unwrap_or(endpoint);
-    let authority = endpoint
-        .strip_prefix("https://")
-        .ok_or(ExportError::Endpoint)?;
-    if authority.contains(['@', '/', '\\', '?', '#'])
-        || authority.ends_with(':')
+    let (scheme, authority) = endpoint.split_once("://").ok_or(ExportError::Endpoint)?;
+    if !scheme.eq_ignore_ascii_case("https")
+        || authority.contains(['@', '/', '\\', '?', '#'])
         || authority.contains(|c: char| c.is_whitespace() || c.is_control())
     {
         return Err(ExportError::Endpoint);
     }
     let url = Url::parse(endpoint).map_err(|_| ExportError::Endpoint)?;
+    if let Some(domain) = url.domain() {
+        ServerName::try_from(domain).map_err(|_| ExportError::Endpoint)?;
+    }
     if url.port() == Some(0) {
         return Err(ExportError::Endpoint);
     }
@@ -152,6 +167,7 @@ fn collector_origin(endpoint: &str) -> Result<String, ExportError> {
 }
 
 fn collector_roots(ca: &[u8]) -> Result<RootCertStore, ExportError> {
+    let pem = str::from_utf8(ca).map_err(|_| ExportError::Trust)?;
     let mut roots = RootCertStore::empty();
     for section in <(SectionKind, Vec<u8>)>::pem_slice_iter(ca) {
         let Ok((SectionKind::Certificate, der)) = section else {
@@ -173,7 +189,7 @@ fn collector_roots(ca: &[u8]) -> Result<RootCertStore, ExportError> {
             .add(CertificateDer::from(der))
             .map_err(|_| ExportError::Trust)?;
     }
-    if roots.is_empty() {
+    if roots.is_empty() || roots.len() != pem.matches("-----BEGIN ").count() {
         return Err(ExportError::Trust);
     }
     Ok(roots)
@@ -192,13 +208,22 @@ fn collector_tls_config(ca: &[u8]) -> Result<ClientConfig, ExportError> {
 
 #[derive(Clone, Debug)]
 struct CollectorClient {
+    service: &'static str,
     runtime: Handle,
     client: Client,
+    deadline: Arc<OnceLock<Instant>>,
 }
 
 impl CollectorClient {
-    fn build(ca: &[u8], timeout: Duration, runtime: &Handle) -> Result<Self, ExportError> {
+    fn build(
+        service: &'static str,
+        ca: &[u8],
+        timeout: Duration,
+        runtime: &Handle,
+    ) -> Result<Self, ExportError> {
         Ok(Self {
+            service,
+            deadline: Arc::default(),
             runtime: runtime.clone(),
             client: Client::builder()
                 .https_only(true)
@@ -220,10 +245,60 @@ impl HttpClient for CollectorClient {
             header::CONTENT_TYPE,
             header::HeaderValue::from_static(OTLP_CONTENT_TYPE),
         );
+        let (signal, rejected_count) = match request.uri().path() {
+            "/v1/traces" => ("traces", "rejectedSpans"),
+            "/v1/metrics" => ("metrics", "rejectedDataPoints"),
+            _ => return Err("unexpected OTLP path".into()),
+        };
         let client = self.client.clone();
-        self.runtime
-            .spawn(async move { client.send_bytes(request).await })
-            .await?
+        let cutoff = self.deadline.clone();
+        let result = self
+            .runtime
+            .spawn(async move {
+                let Some(&deadline) = cutoff.get() else {
+                    return client.send_bytes(request).await;
+                };
+                if Instant::now() >= deadline {
+                    return Err("export deadline elapsed".into());
+                }
+                timeout_at(deadline, client.send_bytes(request)).await?
+            })
+            .await?;
+        let reason = match &result {
+            Err(_) => "transport",
+            Ok(response) => match rejection(response, rejected_count) {
+                Some(reason) => reason,
+                None => return result,
+            },
+        };
+        tracing::warn!(target: TELEMETRY_TARGET, service = self.service, event = "export_failed", signal, reason);
+        Err(reason.into())
+    }
+}
+
+fn rejection(response: &Response<Bytes>, rejected_count: &str) -> Option<&'static str> {
+    if !response.status().is_success() {
+        return Some("http_status");
+    }
+    if response.status() != StatusCode::OK {
+        return Some("invalid_response");
+    }
+    let Ok(serde_json::Value::Object(body)) = serde_json::from_slice(response.body()) else {
+        return Some("invalid_response");
+    };
+    let partial = body
+        .get("partialSuccess")
+        .filter(|value| !value.is_null())?;
+    let Some(fields) = partial.as_object() else {
+        return Some("invalid_response");
+    };
+    let count = fields
+        .get(rejected_count)
+        .filter(|value| !value.is_null())?;
+    match count.as_u64().or_else(|| count.as_str()?.parse().ok()) {
+        Some(0) => None,
+        Some(_) => Some("partial_success"),
+        None => Some("invalid_response"),
     }
 }
 
@@ -240,8 +315,12 @@ mod tests {
             ));
         }
         assert_eq!(
-            collector_origin("https://EXAMPLE.test:443/").unwrap(),
+            collector_origin("HTTPS://EXAMPLE.test:443/").unwrap(),
             "https://example.test",
+        );
+        assert_eq!(
+            collector_origin("https://example.test:").unwrap(),
+            "https://example.test"
         );
         assert_eq!(
             collector_origin("https://[::1]:4318").unwrap(),

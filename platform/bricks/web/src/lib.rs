@@ -144,23 +144,30 @@ fn has_supported_json_headers(headers: &HeaderMap) -> bool {
     let Ok(value) = value.to_str() else {
         return false;
     };
-    let Some((kind, params)) = value.split_once(';') else {
+    let mut parts = value.split(';').map(|part| part.trim_matches([' ', '\t']));
+    if !parts
+        .next()
+        .is_some_and(|kind| kind.as_bytes().eq_ignore_ascii_case(JSON.as_bytes()))
+    {
+        return false;
+    }
+    let mut parameters = parts.filter(|part| !part.is_empty());
+    let Some(parameter) = parameters.next() else {
+        return true;
+    };
+    let Some((name, value)) = parameter.split_once('=') else {
         return false;
     };
-    let media = if kind.ends_with([' ', '\t']) || params.trim_start_matches(' ').starts_with('\t') {
-        let kind = kind.trim_end_matches([' ', '\t']);
-        let params = params.trim_start_matches([' ', '\t']);
-        format!("{kind};{params}").parse::<mime::Mime>()
-    } else {
-        value.parse()
-    };
-    let Ok(media) = media else {
-        return false;
-    };
-    let mut params = media.params();
-    media.essence_str().as_bytes() == JSON.as_bytes()
-        && params
-            .next()
-            .is_none_or(|pair| pair == (mime::CHARSET, mime::UTF_8))
-        && params.next().is_none()
+    parameters.next().is_none() && name.eq_ignore_ascii_case("charset") && is_utf8(value)
+}
+
+fn is_utf8(value: &str) -> bool {
+    let quoted = value.strip_prefix('"').and_then(|v| v.strip_suffix('"'));
+    let mut bytes = quoted.unwrap_or(value).bytes();
+    let decoded = std::iter::from_fn(move || match bytes.next()? {
+        b'\\' if quoted.is_some() => Some(bytes.next().unwrap_or(b'\\')),
+        byte => Some(byte),
+    })
+    .map(|byte| byte.to_ascii_lowercase());
+    decoded.clone().eq(b"utf-8".iter().copied()) || decoded.eq(b"csutf8".iter().copied())
 }

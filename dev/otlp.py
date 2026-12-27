@@ -108,11 +108,12 @@ class Receiver(BaseHTTPRequestHandler):
         self.server.received.append((self.path, str(self.headers), json.loads(payload)))
         self.server.arrivals.put(self.path)
         if self.server.release.wait(15) and not self.server.discard.is_set():
-            self.send_response_only(200)
+            status, body = self.server.replies.get(self.path, (200, b"{}"))
+            self.send_response_only(status)
             self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", "2")
+            self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(b"{}")
+            self.wfile.write(body)
 
 
 def attributes(item):
@@ -142,6 +143,7 @@ class Export(unittest.TestCase):
         server.connections = []
         server.failed_tls = threading.Event()
         server.received = []
+        server.replies = {}
         server.arrivals = queue.Queue()
         server.release = threading.Event()
         server.discard = threading.Event()
@@ -321,9 +323,13 @@ export_timeout_ms = {timeout}
 
     def test_startup_failures(self):
         (self.folder / "bad.pem").write_text("private-ca")
+        ca = (self.folder / "ca.pem").read_bytes()
+        (self.folder / "joined.pem").write_bytes(ca.rstrip() + ca)
         for args, category, field in [
             ({"ca": "private-missing.pem"}, "open_failed", "telemetry.otlp.ca_file"),
             ({"ca": "bad.pem"}, "invalid_trust", "telemetry.otlp.ca_file"),
+            ({"ca": "joined.pem"}, "invalid_trust", "telemetry.otlp.ca_file"),
+            ({"endpoint": "https://-collector.example:4318"}, "invalid_config", "telemetry.otlp.endpoint"),
             ({"ca": "leaf.pem"}, "invalid_trust", "telemetry.otlp.ca_file"),
             ({"endpoint": "http://127.0.0.1:4318"}, "invalid_config", "telemetry.otlp.endpoint"),
             ({"endpoint": "https:localhost"}, "invalid_config", "telemetry.otlp.endpoint"),
@@ -364,6 +370,33 @@ export_timeout_ms = {timeout}
         self.assertEqual(warnings[0]["level"], "WARN")
         self.assertEqual(warnings[0]["fields"]["reason"], reason)
 
+    def test_null_response_fields_are_unset(self):
+        self.server.replies = {
+            "/v1/traces": (200, b'{"partialSuccess":null}'),
+            "/v1/metrics": (200, b'{"partialSuccess":{"rejectedDataPoints":null}}'),
+        }
+        with self.service() as port:
+            self.healthy(port)
+        self.assertEqual({p for p, _, _ in self.server.received}, set(self.server.replies))
+        events = [entry["fields"]["event"] for entry in self.logs]
+        self.assertNotIn("export_failed", events)
+        self.assertNotIn("export_shutdown_incomplete", events)
+
+    def test_collector_failures_are_visible_without_echoing_responses(self):
+        for signal, status, body, reason in [
+            ("traces", 400, b"private-rejection", "http_status"),
+            ("metrics", 204, b"", "invalid_response"),
+            ("metrics", 200, b"private-response", "invalid_response"),
+            ("traces", 200, b'{"partialSuccess":{"rejectedSpans":"1","errorMessage":"private-reason"}}', "partial_success"),
+            ("metrics", 200, b'{"partialSuccess":{"rejectedDataPoints":1}}', "partial_success"),
+        ]:
+            with self.subTest(signal=signal, status=status, reason=reason):
+                self.server.replies = {f"/v1/{signal}": (status, body)}
+                with self.service() as port:
+                    self.healthy(port)
+                failures = [e["fields"] for e in self.logs if e["fields"].get("event") == "export_failed"]
+                self.assertEqual([(e["signal"], e["reason"]) for e in failures], [(signal, reason)])
+
     def test_outage_after_success(self):
         with self.service() as port:
             self.healthy(port)
@@ -393,12 +426,18 @@ export_timeout_ms = {timeout}
     def test_send_timeout_releases_exporter(self):
         self.server.release.clear()
         with self.service(timeout=200) as port:
-            for _ in range(2):
+            for expected in (64, 128):
                 for _ in range(64):
                     self.assertEqual(request(port)[0], 200)
-                self.assertEqual(self.server.arrivals.get(timeout=2), "/v1/traces")
-            spans, _ = self.signals()
-            self.assertEqual(len({s["spanId"] for s in spans}), 128)
+                deadline = time.monotonic() + 2
+                while True:
+                    remaining = max(0, deadline - time.monotonic())
+                    self.assertEqual(self.server.arrivals.get(timeout=remaining), "/v1/traces")
+                    spans, _ = self.signals()
+                    if len(spans) >= expected:
+                        break
+                self.assertEqual(len(spans), expected)
+                self.assertEqual(len({s["spanId"] for s in spans}), expected)
             self.healthy(port)
 
     def test_both_signals_share_cleanup(self):

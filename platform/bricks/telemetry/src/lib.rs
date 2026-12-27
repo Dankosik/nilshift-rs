@@ -33,6 +33,7 @@ pub fn panicked(service: &'static str) {
 pub enum StopOutcome {
     Drained,
     DrainTimeout,
+    DrainTimeoutAfterListenerFailure(ErrorKind),
     ListenerFailed(ErrorKind),
     InvalidServer,
 }
@@ -41,6 +42,7 @@ pub fn stopped(service: &'static str, outcome: StopOutcome) {
     let (outcome, io_error_kind) = match outcome {
         StopOutcome::Drained => ("drained", None),
         StopOutcome::DrainTimeout => ("drain_timeout", None),
+        StopOutcome::DrainTimeoutAfterListenerFailure(kind) => ("drain_timeout", Some(kind)),
         StopOutcome::ListenerFailed(kind) => ("accept_failed", Some(kind)),
         StopOutcome::InvalidServer => ("invalid_server", None),
     };
@@ -64,6 +66,7 @@ enum Providers {
     Otlp {
         traces: SdkTracerProvider,
         metrics: SdkMeterProvider,
+        deadline: std::sync::Arc<std::sync::OnceLock<tokio::time::Instant>>,
     },
 }
 

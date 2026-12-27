@@ -36,11 +36,37 @@ fn malformed_missing_or_ambiguous_material_fails_closed() {
     rejects("-----BEGIN CERTIFICATE-----\nbroken", &pem);
     rejects(&cert, "-----BEGIN PRIVATE KEY-----\nsecret");
     rejects(&format!("{cert}{pem}"), &pem);
+    rejects(&format!("{}{cert}", cert.trim_end()), &pem);
+    rejects(&cert, &format!("{}{pem}", pem.trim_end()));
     rejects(&cert, &format!("{pem}{pem}"));
     rejects(
         &format!("{cert}-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----"),
         &pem,
     );
+}
+
+#[test]
+fn dns_sans_must_be_usable_as_presented_names() {
+    let key = KeyPair::generate().unwrap();
+    let label = "a".repeat(63);
+    let long_suffix = format!("{label}.{label}.{label}.{}", "b".repeat(60));
+    for (name, valid) in [
+        ("api..example", false),
+        ("service.example.", false),
+        ("*.example.com", true),
+        (&format!("*.{long_suffix}"), false),
+        ("127.0.0.1", true),
+    ] {
+        let cert = CertificateParams::new(vec![name.into()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        assert_eq!(
+            server_config(cert.pem().as_bytes(), key.serialize_pem().as_bytes()).is_ok(),
+            valid,
+            "{name}"
+        );
+    }
 }
 
 #[test]

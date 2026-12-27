@@ -150,6 +150,37 @@ async fn admission_precedes_extraction_across_routes_and_recovers_on_disconnect(
 }
 
 #[tokio::test]
+async fn installing_fallbacks_before_product_middleware_preserves_preflight() {
+    use axum::{
+        extract::Request,
+        http::{Method, StatusCode},
+        middleware::{self, Next},
+        response::IntoResponse,
+    };
+
+    let routes = Router::new().route("/example", post(|| async {}));
+    let app = web::with_fallbacks(routes).layer(middleware::from_fn(
+        |req: Request, next: Next| async move {
+            if req.method() == Method::OPTIONS {
+                return StatusCode::NO_CONTENT.into_response();
+            }
+            next.run(req).await
+        },
+    ));
+    run(app, limits(), async |addr, stop| {
+        request(addr, "OPTIONS /example", 204).await;
+        problem(
+            &request(addr, "GET /example", 405).await,
+            405,
+            "method_not_allowed",
+        );
+        stop.send(Instant::now()).unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn probes_reserve_only_exact_paths_and_never_serve_a_head_body() {
     let app = Router::new()
         .route("/livez", get(|| async { "shadow" }))
@@ -228,6 +259,52 @@ async fn impossible_limits_and_plaintext_outside_loopback_are_rejected() {
     .unwrap();
     let outcome = server.serve(listener, async { Instant::now() }).await;
     assert_eq!(outcome, Err(ServerError::NonLoopback));
+}
+
+#[tokio::test]
+async fn a_handler_that_ignores_a_complete_upload_cannot_blame_the_client() {
+    let app = Router::new().route("/pending", post(std::future::pending::<()>));
+    let limits = Limits {
+        request_timeout: Duration::from_millis(100),
+        ..limits()
+    };
+    run(app, limits, async |addr, stop| {
+        let socket = send(
+            addr,
+            "POST /pending HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\n\r\nx",
+        )
+        .await;
+        problem(&reply(socket, 503).await, 503, "unavailable");
+        stop.send(Instant::now()).unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn abandoning_a_pending_upload_does_not_make_later_work_a_client_timeout() {
+    let app = Router::new().route(
+        "/optional",
+        post(|body: axum::body::Body| async move {
+            assert!(axum::body::to_bytes(body, 64).now_or_never().is_none());
+            std::future::pending::<()>().await
+        }),
+    );
+    let limits = Limits {
+        request_timeout: Duration::from_millis(100),
+        ..limits()
+    };
+    run(app, limits, async |addr, stop| {
+        let socket = send(
+            addr,
+            "POST /optional HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\n\r\n",
+        )
+        .await;
+        problem(&reply(socket, 503).await, 503, "unavailable");
+        stop.send(Instant::now()).unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

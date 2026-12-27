@@ -218,7 +218,10 @@ class ProcessTests(unittest.TestCase):
         self.child.terminate()
         return start
 
-    def finish(self, start: float, *, outcome: str = "drained", markers: bytes = b"") -> list[dict]:
+    def finish(
+        self, start: float, *, outcome: str = "drained", markers: bytes = b"",
+        io_error: str | None = None,
+    ) -> list[dict]:
         code = self.child.wait(timeout=self.budget + SCHEDULER_MARGIN)
         elapsed = time.monotonic() - start
         print(f"{outcome} after {elapsed:.3f}s (budget {self.budget:.3f}s)", flush=True)
@@ -232,8 +235,10 @@ class ProcessTests(unittest.TestCase):
         self.assertEqual(sum(event["fields"].get("event") == "stopped" for event in events), 1)
         self.assertEqual(events[-1]["fields"]["event"], "stopped")
         self.assertEqual(events[-1]["fields"]["outcome"], outcome)
-        if outcome != "accept_failed":
+        if io_error is None:
             self.assertNotIn("io_error_kind", events[-1]["fields"])
+        else:
+            self.assertEqual(events[-1]["fields"]["io_error_kind"], io_error)
         self.assert_listener_closed(self.port)
         return events
 
@@ -304,6 +309,13 @@ class ProcessTests(unittest.TestCase):
         self.assertLessEqual(time.monotonic() - start, self.budget + SCHEDULER_MARGIN)
         self.assert_listener_closed(self.port)
 
+    def exhaust_descriptors(self) -> None:
+        for _ in range(32):
+            try:
+                self.connect()
+            except (ConnectionRefusedError, ConnectionResetError):
+                break
+
     def test_listener_failure_reports_io_category(self) -> None:
         self.start(
             self.standalone,
@@ -311,14 +323,33 @@ class ProcessTests(unittest.TestCase):
             launcher=("/bin/sh", "-c", 'ulimit -n 32 && exec "$@"', "limited-server"),
         )
         start = time.monotonic()
-        for _ in range(32):
-            try:
-                self.connect()
-            except (ConnectionRefusedError, ConnectionResetError):
-                break
-        events = self.finish(start, outcome="accept_failed")
+        self.exhaust_descriptors()
+        events = self.finish(start, outcome="accept_failed", io_error="TooManyOpenFiles")
         self.assertEqual(events[-1]["level"], "INFO")
-        self.assertEqual(events[-1]["fields"]["io_error_kind"], "TooManyOpenFiles")
+
+    def test_listener_failure_is_preserved_when_drain_expires(self) -> None:
+        self.start(
+            self.fixture,
+            connections=32,
+            request_ms=250,
+            launcher=("/bin/sh", "-c", 'ulimit -n 32 && exec "$@"', "limited-server"),
+        )
+        client = self.connect()
+        client.request("POST", "/stuck")
+        self.wait_for(self.out, b"blocked\n")
+        start = time.monotonic()
+        self.exhaust_descriptors()
+        self.finish(start, outcome="drain_timeout", markers=b"blocked\n", io_error="TooManyOpenFiles")
+
+    def test_runtime_panic_drains_the_sanitized_event(self) -> None:
+        (self.root / "service.toml").write_text(settings())
+        result = subprocess.run(
+            [self.standalone, "--config", "service.toml"],
+            cwd=self.root, env={"TOKIO_WORKER_THREADS": "0"},
+            capture_output=True, timeout=WAIT, check=False,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(json.loads(result.stderr)["fields"], {"event": "panic", "service": "standalone"})
 
     def test_startup_rejects_bad_inputs_before_binding_and_reuses_port(self) -> None:
         def rejected(binary: Path, expected: str, *args: str) -> str:

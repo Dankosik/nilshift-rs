@@ -2,6 +2,8 @@
 
 Your first commit should be a feature. Give product developers and coding agents an ordinary Rust foundation they own, with repeatable decisions made once at the right boundary.
 
+**Think like a maintainer.** You are responsible for the code you write and the decisions you make. Exercise independent engineering judgment. Make choices as if you will be the one maintaining, debugging, and evolving this project for years to come.
+
 ## Product rules
 
 - Copy the platform once per product. Each executable selects its own dependencies, privileges and lifecycle. An unused capability must cost no platform code in that binary and require no server, migrations, secrets or configuration.

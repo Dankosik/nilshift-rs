@@ -52,7 +52,7 @@ def hold():
         assert response.readline() == b"HTTP/1.1 100 Continue\r\n"
         assert response.readline() == b"\r\n"
     held.send(b"{")
-    probe("/readyz", 503)
+    probe("/readyz", 200)
     return held
 
 

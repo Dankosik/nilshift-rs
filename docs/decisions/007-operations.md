@@ -6,7 +6,7 @@
 
 Reject incomplete configuration and unexpected fields before opening resources. Require verified transport and explicit trust for protected workloads. Keep plaintext fixtures on isolated loopback. Register cleanup when a resource opens. Undo partial startup in reverse order.
 
-Liveness stays independent of request admission. Readiness verifies that required operations can proceed, including access and trust checks. Bound concurrency and deadlines against the actual bottleneck. Reserve time to persist local outcomes before starting outbound calls. A downstream outage should not prevent a permitted local replay.
+Liveness stays independent of request admission. Readiness reflects the service lifecycle and required dependencies, including access and trust checks. Keep instances in rotation during transient saturation so a full instance does not shift its entire share of traffic to its peers. Reject excess work at the admission gate. Bound concurrency and deadlines against the actual bottleneck. Reserve time to persist local outcomes before starting outbound calls. A downstream outage should not prevent a permitted local replay.
 
 ## Safe operation
 

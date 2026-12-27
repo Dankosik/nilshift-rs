@@ -488,6 +488,7 @@ class ProcessTests(unittest.TestCase):
                     reply.begin()
                     self.problem(reply, status, code)
                     self.assertEqual(reply.getheader("Connection"), "close")
+                sock.settimeout(1)
                 self.assertEqual(sock.recv(1), b"")
         self.probe(self.connect(), "/readyz")
         self.finish(self.terminate())
@@ -521,7 +522,7 @@ class ProcessTests(unittest.TestCase):
         self.probe(client, "/livez")
         self.probe(client, "/readyz")
         held = self.hold()
-        self.probe(client, "/readyz", 503)
+        self.probe(client, "/readyz")
         self.probe(client, "/livez")
         client.request("POST", "/work")
         self.problem(client.getresponse(), 503, "unavailable")
@@ -534,10 +535,10 @@ class ProcessTests(unittest.TestCase):
         self.assertEqual(reply.read(), b"")
         events = self.finish(self.terminate(), markers=b"entered\nworked\n")
         refusals = [e["fields"]["outcome"] for e in events if e["fields"].get("status") == 503]
-        self.assertEqual(refusals, ["admission_rejected", "admission_rejected"])
+        self.assertEqual(refusals, ["admission_rejected"])
 
     def test_interrupted_upload_releases_slot_and_saturation_precedes_decoding(self) -> None:
-        self.start(self.standalone)
+        self.start(self.standalone, request_ms=4000)
         client = self.connect()
         sender = self.connect()
         sender.request(
@@ -547,13 +548,23 @@ class ProcessTests(unittest.TestCase):
             self.assertIn(b"100 Continue", response.readline())
             self.assertEqual(response.readline(), b"\r\n")
         sender.send(b"{")
-        self.probe(client, "/readyz", 503)
+        self.probe(client, "/readyz")
         client.request("POST", DOUBLE, b"{", JSON)
-        self.problem(client.getresponse(), 503, "unavailable")
+        refusal = client.getresponse()
+        self.problem(refusal, 503, "unavailable")
+        self.assertEqual(refusal.getheader("Connection"), "close")
         sender.close()
-        self.await_readiness(client, 200)
-        client.request("POST", DOUBLE, b'{"value":5}', JSON)
-        self.assertEqual(json.loads(client.getresponse().read()), {"result": 10})
+        end = time.monotonic() + 1
+        while time.monotonic() < end:
+            client.request("POST", DOUBLE, b'{"value":5}', JSON)
+            reply = client.getresponse()
+            if reply.status == 200:
+                self.assertEqual(json.loads(reply.read()), {"result": 10})
+                break
+            self.problem(reply, 503, "unavailable")
+            self.assertEqual(reply.getheader("Connection"), "close")
+        else:
+            self.fail("interrupted upload did not release admission")
         self.finish(self.terminate())
 
     def test_withdrawal_denies_work_on_reused_socket_with_free_capacity(self) -> None:

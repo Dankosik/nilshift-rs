@@ -6,6 +6,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     task::{Context, Poll},
+    time::Duration,
 };
 
 use axum::{
@@ -22,11 +23,17 @@ use tokio::{
     time::{Instant, timeout_at},
 };
 
-use crate::{BodyLimit, Limits, Problem};
+use crate::{BodyLimit, Problem};
 
 const LIVE_PATH: &str = "/livez";
 const READY_PATH: &str = "/readyz";
 const PROBE_METHOD: Method = Method::GET;
+
+#[derive(Clone, Copy)]
+pub(super) struct RequestLimits {
+    pub(super) request_timeout: Duration,
+    pub(super) max_body_bytes: usize,
+}
 
 #[derive(Clone, Copy)]
 struct AdmissionRejected;
@@ -35,8 +42,8 @@ pub fn was_admission_rejected(response: &Response) -> bool {
     response.extensions().get::<AdmissionRejected>().is_some()
 }
 
-pub(crate) async fn admit(
-    State((request_slots, limits)): State<(Arc<Semaphore>, Limits)>,
+pub(super) async fn admit(
+    State((request_slots, limits)): State<(Arc<Semaphore>, RequestLimits)>,
     request: Request,
     next: Next,
 ) -> Response {
@@ -68,7 +75,7 @@ pub(crate) async fn admit(
 async fn run_request(
     request: Request,
     next: Next,
-    limits: Limits,
+    limits: RequestLimits,
     body_ended: &Arc<AtomicBool>,
 ) -> Response {
     let deadline = Instant::now() + limits.request_timeout;

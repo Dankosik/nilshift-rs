@@ -47,7 +47,7 @@ impl Telemetry {
         app.layer(middleware::from_fn(move |request: Request, next: Next| {
             let start = Instant::now();
             let route = request.extensions().get::<MatchedPath>().cloned();
-            let method = request.method().clone();
+            let method = method_label(request.method());
             #[cfg(feature = "otlp")]
             let response_telemetry = response_telemetry.clone();
             let parent = parent_context(request.headers());
@@ -60,7 +60,7 @@ impl Telemetry {
                 parent: None,
                 "http.request",
                 service,
-                method = method_label(&method),
+                method,
                 route = route.as_ref().map(MatchedPath::as_str),
                 trace_id = %span.span_context().trace_id(),
                 span_id = %span.span_context().span_id(),
@@ -76,7 +76,7 @@ impl Telemetry {
                 #[cfg(feature = "otlp")]
                 if let Some(telemetry) = response_telemetry {
                     telemetry.record_response(
-                        method_label(&method),
+                        method,
                         route.as_ref().map(MatchedPath::as_str),
                         response.status(),
                         outcome,
@@ -98,17 +98,17 @@ impl Telemetry {
     }
 }
 
-fn method_label(method: &Method) -> &str {
+fn method_label(method: &Method) -> &'static str {
     match *method {
-        Method::GET
-        | Method::POST
-        | Method::HEAD
-        | Method::OPTIONS
-        | Method::PUT
-        | Method::PATCH
-        | Method::DELETE
-        | Method::CONNECT
-        | Method::TRACE => method.as_str(),
+        Method::GET => "GET",
+        Method::POST => "POST",
+        Method::HEAD => "HEAD",
+        Method::OPTIONS => "OPTIONS",
+        Method::PUT => "PUT",
+        Method::PATCH => "PATCH",
+        Method::DELETE => "DELETE",
+        Method::CONNECT => "CONNECT",
+        Method::TRACE => "TRACE",
         _ => "_OTHER",
     }
 }
@@ -167,14 +167,14 @@ impl HttpResponseTelemetry {
 
     fn record_response(
         &self,
-        method: &str,
+        method: &'static str,
         route: Option<&str>,
         status: StatusCode,
         outcome: &'static str,
         elapsed: Duration,
     ) {
         let mut attributes = vec![
-            KeyValue::new("http.request.method", method.to_owned()),
+            KeyValue::new("http.request.method", method),
             KeyValue::new("http.response.status_code", i64::from(status.as_u16())),
             KeyValue::new("outcome", outcome),
         ];

@@ -8,7 +8,11 @@ use tokio::{
     time::{Instant, sleep_until, timeout_at},
 };
 
-use crate::{admission::admit, http1, with_fallbacks};
+use crate::{
+    admission::{RequestLimits, admit},
+    http1::{self, Http1Timeouts},
+    with_fallbacks,
+};
 
 #[derive(Clone, Copy)]
 pub struct Limits {
@@ -46,7 +50,10 @@ pub enum ServerError {
 pub struct Server {
     app: Router,
     transport: Transport,
-    limits: Limits,
+    max_connections: usize,
+    timeouts: Http1Timeouts,
+    withdraw: Duration,
+    drain: Duration,
     request_slots: Arc<Semaphore>,
 }
 
@@ -104,14 +111,25 @@ impl Server {
     ) -> Result<Self, InvalidLimits> {
         limits.validate(&transport, Instant::now())?;
         let request_slots = Arc::new(Semaphore::new(limits.max_in_flight));
+        let request_limits = RequestLimits {
+            request_timeout: limits.request_timeout,
+            max_body_bytes: limits.max_body_bytes,
+        };
         let app = observe(with_fallbacks(app).layer(middleware::from_fn_with_state(
-            (request_slots.clone(), limits),
+            (request_slots.clone(), request_limits),
             admit,
         )));
         Ok(Self {
             app,
             transport,
-            limits,
+            max_connections: limits.max_connections,
+            timeouts: Http1Timeouts {
+                header_timeout: limits.header_timeout,
+                write_timeout: limits.write_timeout,
+                idle_timeout: limits.idle_timeout,
+            },
+            withdraw: limits.withdraw,
+            drain: limits.drain,
             request_slots,
         })
     }
@@ -124,7 +142,10 @@ impl Server {
         let Self {
             app,
             transport,
-            limits,
+            max_connections,
+            timeouts,
+            withdraw,
+            drain,
             request_slots,
         } = self;
         match &transport {
@@ -141,19 +162,19 @@ impl Server {
         }
         let (drain_tx, drain_rx) = watch::channel(());
         let mut connections = JoinSet::new();
-        let mut withdraw = pin!(async {
+        let mut withdrawal = pin!(async {
             let received_at = shutdown_signal_at.await;
             request_slots.close();
-            let deadline = received_at + limits.withdraw;
+            let deadline = received_at + withdraw;
             sleep_until(deadline).await;
             deadline
         });
         let (drain_budget_origin, outcome) = loop {
             let accepted = tokio::select! {
                 biased;
-                deadline = &mut withdraw => break (deadline, Ok(())),
+                deadline = &mut withdrawal => break (deadline, Ok(())),
                 _ = connections.join_next(), if !connections.is_empty() => continue,
-                result = listener.accept(), if connections.len() < limits.max_connections => result,
+                result = listener.accept(), if connections.len() < max_connections => result,
             };
             match accepted {
                 Ok((socket, _)) => {
@@ -161,7 +182,7 @@ impl Server {
                         socket,
                         app.clone(),
                         transport.clone(),
-                        limits,
+                        timeouts,
                         drain_rx.clone(),
                     ));
                 }
@@ -183,7 +204,7 @@ impl Server {
         };
         drop(listener);
         drop(drain_tx);
-        timeout_at(drain_budget_origin + limits.drain, async {
+        timeout_at(drain_budget_origin + drain, async {
             while connections.join_next().await.is_some() {}
         })
         .await
@@ -196,11 +217,11 @@ async fn connection(
     socket: TcpStream,
     app: Router,
     transport: Transport,
-    limits: Limits,
+    timeouts: Http1Timeouts,
     drain_rx: watch::Receiver<()>,
 ) {
     match transport {
-        Transport::Loopback => http1::serve(socket, app, limits, drain_rx).await,
+        Transport::Loopback => http1::serve(socket, app, timeouts, drain_rx).await,
         #[cfg(feature = "tls")]
         Transport::Tls {
             config,
@@ -213,7 +234,7 @@ async fn connection(
                 _ = drain_rx.changed() => {}
                 result = handshake => {
                     if let Ok(Ok(stream)) = result {
-                        http1::serve(stream, app, limits, drain_rx).await;
+                        http1::serve(stream, app, timeouts, drain_rx).await;
                     }
                 }
             }

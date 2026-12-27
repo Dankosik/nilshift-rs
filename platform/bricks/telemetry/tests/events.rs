@@ -220,6 +220,28 @@ async fn future_traceparent_version_accepts_an_extension() {
 }
 
 #[tokio::test]
+async fn request_spans_preserve_only_the_supported_method_labels() {
+    let log = Log::default();
+    let _capture = log.capture();
+    let router = Router::new().fallback(|| async { StatusCode::NO_CONTENT });
+    let app = telemetry::Telemetry::local("example").observe(router, |_| false);
+    let methods = [
+        "GET", "POST", "HEAD", "OPTIONS", "PUT", "PATCH", "DELETE", "CONNECT", "TRACE",
+    ];
+    for method in methods.into_iter().chain(["QUERY", "get"]) {
+        let mut req = request(None);
+        *req.method_mut() = method.parse().unwrap();
+        app.clone().oneshot(req).await.unwrap();
+    }
+    let events = log.events();
+    let labels: Vec<_> = events
+        .iter()
+        .map(|event| event["spans"][0]["method"].as_str().unwrap())
+        .collect();
+    assert_eq!(labels, [methods.as_slice(), &["_OTHER", "_OTHER"]].concat());
+}
+
+#[tokio::test]
 async fn early_rejection_has_no_raw_path_or_extension_method() {
     #[derive(Clone)]
     struct Rejected;

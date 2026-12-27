@@ -156,12 +156,12 @@ fn run_server<P>(
     let path = config_path(env::args_os().skip(1)).ok_or(StartupFailure::InvalidArguments)?;
     let config::Config {
         server,
-        transport: profile,
+        transport: transport_config,
         shutdown,
         otlp,
         product,
     } = load(&path)?;
-    let transport = configure_transport(profile)?;
+    let transport = configure_transport(transport_config)?;
     let (listen, limits) = server_settings(server, &shutdown);
     let runtime = Runtime::new().map_err(|_| StartupFailure::InitFailed("runtime"))?;
     let telemetry = configure_telemetry(service, otlp, runtime.handle())?;
@@ -251,10 +251,10 @@ fn cleanup_deadlines(
 
 fn configure_telemetry(
     service: &'static str,
-    profile: Option<config::Otlp>,
+    otlp_config: Option<config::Otlp>,
     _handle: &Handle,
 ) -> Result<telemetry::Telemetry, StartupFailure> {
-    match profile {
+    match otlp_config {
         None => Ok(telemetry::Telemetry::local(service)),
         #[cfg(not(feature = "otlp"))]
         Some(_) => Err(StartupFailure::UnsupportedFeature(
@@ -274,8 +274,8 @@ fn configure_telemetry(
     }
 }
 
-fn configure_transport(profile: config::Transport) -> Result<Transport, StartupFailure> {
-    match profile {
+fn configure_transport(transport_config: config::Transport) -> Result<Transport, StartupFailure> {
+    match transport_config {
         config::Transport::Loopback {} => Ok(Transport::Loopback),
         #[cfg(not(feature = "tls"))]
         config::Transport::Tls { .. } => Err(StartupFailure::UnsupportedFeature(

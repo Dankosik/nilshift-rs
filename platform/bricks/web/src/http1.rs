@@ -2,6 +2,7 @@ use std::{
     io,
     pin::{Pin, pin},
     task::{Context, Poll},
+    time::Duration,
 };
 
 use axum::Router;
@@ -14,25 +15,30 @@ use tokio::{
 };
 use tower::ServiceExt;
 
-use crate::Limits;
+#[derive(Clone, Copy)]
+pub(super) struct Http1Timeouts {
+    pub(super) header_timeout: Duration,
+    pub(super) write_timeout: Duration,
+    pub(super) idle_timeout: Duration,
+}
 
 pub(super) async fn serve(
     stream: impl AsyncRead + AsyncWrite + Unpin,
     app: Router,
-    limits: Limits,
+    timeouts: Http1Timeouts,
     mut drain_rx: watch::Receiver<()>,
 ) {
     let (phase_tx, phase_rx) =
-        watch::channel(Phase::Headers(Instant::now() + limits.header_timeout));
+        watch::channel(Phase::Headers(Instant::now() + timeouts.header_timeout));
     let stream = PhaseTrackingStream {
         stream,
         phase_tx: &phase_tx,
-        limits,
+        timeouts,
     };
     let service = service_fn(|request| async {
         phase_tx.send_replace(Phase::Processing);
         let response = app.clone().oneshot(request).await;
-        phase_tx.send_replace(Phase::Writing(Instant::now() + limits.write_timeout));
+        phase_tx.send_replace(Phase::Writing(Instant::now() + timeouts.write_timeout));
         response
     });
     let connection = Builder::new()
@@ -65,7 +71,7 @@ enum Phase {
 struct PhaseTrackingStream<'a, T> {
     stream: T,
     phase_tx: &'a watch::Sender<Phase>,
-    limits: Limits,
+    timeouts: Http1Timeouts,
 }
 
 async fn watch_phase_deadlines(mut phase_rx: watch::Receiver<Phase>) {
@@ -96,8 +102,9 @@ impl<T: AsyncRead + Unpin> AsyncRead for PhaseTrackingStream<'_, T> {
         let start = buf.filled().len();
         let result = Pin::new(&mut self.stream).poll_read(cx, buf);
         if buf.filled().len() > start && matches!(*self.phase_tx.borrow(), Phase::Idle(_)) {
-            self.phase_tx
-                .send_replace(Phase::Headers(Instant::now() + self.limits.header_timeout));
+            self.phase_tx.send_replace(Phase::Headers(
+                Instant::now() + self.timeouts.header_timeout,
+            ));
         }
         result
     }
@@ -116,7 +123,7 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for PhaseTrackingStream<'_, T> {
         let result = Pin::new(&mut self.stream).poll_flush(cx);
         if result.is_ready() && matches!(*self.phase_tx.borrow(), Phase::Writing(_)) {
             self.phase_tx
-                .send_replace(Phase::Idle(Instant::now() + self.limits.idle_timeout));
+                .send_replace(Phase::Idle(Instant::now() + self.timeouts.idle_timeout));
         }
         result
     }

@@ -12,7 +12,9 @@ The cleanup budget starts when the runtime's server block returns, including whe
 
 The runner reserves the last 10% of the remaining time, up to 20 ms, for local logs. If startup fails before the runner enters the server block, diagnostics gets up to 100 ms after the failure event. A blocked write can outlive that wait. Process exit ends the worker and any remaining lines can be lost.
 
-The `stopped` event keeps the outcome `accept_failed` for terminal listener errors, including a failed loopback address lookup. Only this outcome includes `io_error_kind`. Its value is the Rust debug name of the I/O error category and can change with the toolchain. Use `outcome` for stable queries.
+The `stopped` event reports `accept_failed` when the loopback address lookup fails or when draining completes after a terminal accept error. If draining times out after an accept error, `drain_timeout` takes precedence and the event omits `io_error_kind`.
+
+Only `accept_failed` includes `io_error_kind`. Its value is the Rust debug name of the I/O error category and can change with the toolchain. Use `outcome` for stable queries.
 
 Use fixed service names, outcome codes and route templates. Before configuration loads, `startup_failed` accepts a stable failure class and an optional known field name. Never pass an input value, path, parser message or panic payload. The subscriber accepts only the `telemetry` and `service` targets. Service authors own every field and message they emit, including fields on nested spans. Use native events such as `tracing::info!(target: "service", outcome = "accepted")`. The formatter does no content scrubbing.
 

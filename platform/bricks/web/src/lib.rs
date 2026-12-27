@@ -88,7 +88,7 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for Json<T> {
     type Rejection = Problem;
 
     async fn from_request(request: Request, _: &S) -> Result<Self, Problem> {
-        let limit_bytes = checked_json_body_limit(&request)?;
+        let limit_bytes = validate_json_headers_and_get_body_limit(&request)?;
         let body = request.into_body();
         let bytes = to_bytes(body, limit_bytes).await.map_err(|error| {
             if error.source().is_some_and(|e| e.is::<LengthLimitError>()) {
@@ -106,7 +106,7 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for Json<T> {
     }
 }
 
-fn checked_json_body_limit(request: &Request) -> Result<usize, Problem> {
+fn validate_json_headers_and_get_body_limit(request: &Request) -> Result<usize, Problem> {
     let headers = request.headers();
     if !has_supported_json_headers(headers) {
         return Err(Problem::UnsupportedMediaType);

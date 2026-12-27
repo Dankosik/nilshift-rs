@@ -1,7 +1,5 @@
 use std::io::ErrorKind;
 
-#[cfg(feature = "otlp")]
-use opentelemetry_sdk::metrics::SdkMeterProvider;
 use opentelemetry_sdk::{
     Resource,
     trace::{Sampler, SdkTracerProvider},
@@ -57,17 +55,9 @@ pub fn stopped(service: &'static str, outcome: StopOutcome) {
 
 pub struct Telemetry {
     service: &'static str,
-    providers: Providers,
-}
-
-enum Providers {
-    Local(SdkTracerProvider),
+    traces: SdkTracerProvider,
     #[cfg(feature = "otlp")]
-    Otlp {
-        traces: SdkTracerProvider,
-        metrics: SdkMeterProvider,
-        deadline: std::sync::Arc<std::sync::OnceLock<tokio::time::Instant>>,
-    },
+    export: Option<export::OtlpState>,
 }
 
 impl Telemetry {
@@ -78,7 +68,9 @@ impl Telemetry {
             .build();
         Self {
             service,
-            providers: Providers::Local(traces),
+            traces,
+            #[cfg(feature = "otlp")]
+            export: None,
         }
     }
 }

@@ -8,6 +8,8 @@ Before binding a listener, read the certificate chain and private key separately
 
 Supply the leaf first, followed by any intermediate certificates. Rustls PEM decoding and X.509 parsing must yield certificates and a single supported, unencrypted private key matching the leaf. The leaf must be valid at startup according to the host clock, must not be a CA and must include a DNS or IP subject alternative name. If key usage is present, it must permit digital signatures. If extended key usage is present, it must permit TLS server authentication.
 
+Typed PEM decoding skips sections of other types and reads only the first matching private key. To catch extra sections, startup counts `-----BEGIN ` markers in the original UTF-8 text. The chain must have one marker per decoded certificate, and the key file must have exactly one marker.
+
 ## What a client checks
 
 The client verifies the chain against its trust roots and checks the requested name and validity at handshake time. Local checks cannot establish client trust or a name match. Replace the files and restart to rotate the identity.

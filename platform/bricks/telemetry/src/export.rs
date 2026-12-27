@@ -26,16 +26,23 @@ use tokio::{
 };
 use x509_parser::parse_x509_certificate;
 
-use crate::{Providers, TELEMETRY_TARGET, Telemetry, service_resource};
+use crate::{TELEMETRY_TARGET, Telemetry, service_resource};
 
 const OTLP_PROTOCOL: Protocol = Protocol::HttpJson;
 const OTLP_CONTENT_TYPE: &str = "application/json";
+const TRACES_PATH: &str = "/v1/traces";
+const METRICS_PATH: &str = "/v1/metrics";
 
 #[derive(Debug)]
 pub enum ExportError {
     Endpoint,
     Trust,
     Initialization,
+}
+
+pub(super) struct OtlpState {
+    pub(super) metrics: SdkMeterProvider,
+    cutoff: Arc<OnceLock<Instant>>,
 }
 
 impl Telemetry {
@@ -47,11 +54,11 @@ impl Telemetry {
         runtime: &Handle,
     ) -> Result<Self, ExportError> {
         let origin = collector_origin(endpoint)?;
-        let client = CollectorClient::build(service, ca, timeout, runtime)?;
-        let deadline = client.deadline.clone();
+        let cutoff = Arc::new(OnceLock::new());
+        let client = CollectorClient::build(service, ca, timeout, runtime, Arc::clone(&cutoff))?;
         let span_exporter = configure_http_exporter(
             SpanExporter::builder().with_http(),
-            format!("{origin}/v1/traces"),
+            format!("{origin}{TRACES_PATH}"),
             client.clone(),
             timeout,
         )
@@ -59,7 +66,7 @@ impl Telemetry {
         .map_err(|_| ExportError::Initialization)?;
         let metric_exporter = configure_http_exporter(
             MetricExporter::builder().with_http(),
-            format!("{origin}/v1/metrics"),
+            format!("{origin}{METRICS_PATH}"),
             client,
             timeout,
         )
@@ -88,21 +95,17 @@ impl Telemetry {
             .build();
         Ok(Self {
             service,
-            providers: Providers::Otlp {
-                traces,
-                metrics,
-                deadline,
-            },
+            traces,
+            export: Some(OtlpState { metrics, cutoff }),
         })
     }
 
     pub async fn shutdown(self, deadline: Instant) {
-        let Self { service, providers } = self;
-        let Providers::Otlp {
+        let Self {
+            service,
             traces,
-            metrics,
-            deadline: cutoff,
-        } = providers
+            export: Some(OtlpState { metrics, cutoff }),
+        } = self
         else {
             return;
         };
@@ -213,10 +216,11 @@ impl CollectorClient {
         ca: &[u8],
         timeout: Duration,
         runtime: &Handle,
+        deadline: Arc<OnceLock<Instant>>,
     ) -> Result<Self, ExportError> {
         Ok(Self {
             service,
-            deadline: Arc::default(),
+            deadline,
             runtime: runtime.clone(),
             client: Client::builder()
                 .https_only(true)
@@ -238,9 +242,9 @@ impl HttpClient for CollectorClient {
             header::CONTENT_TYPE,
             header::HeaderValue::from_static(OTLP_CONTENT_TYPE),
         );
-        let (signal, rejected_count) = match request.uri().path() {
-            "/v1/traces" => ("traces", "rejectedSpans"),
-            "/v1/metrics" => ("metrics", "rejectedDataPoints"),
+        let (signal, rejected_count_field) = match request.uri().path() {
+            TRACES_PATH => ("traces", "rejectedSpans"),
+            METRICS_PATH => ("metrics", "rejectedDataPoints"),
             _ => return Err("unexpected OTLP path".into()),
         };
         let client = self.client.clone();
@@ -259,7 +263,7 @@ impl HttpClient for CollectorClient {
             .await?;
         let reason = match result {
             Err(reason) => reason,
-            Ok(response) => match rejection(&response, rejected_count) {
+            Ok(response) => match rejection(&response, rejected_count_field) {
                 Some(reason) => reason,
                 None => return Ok(response),
             },
@@ -269,7 +273,7 @@ impl HttpClient for CollectorClient {
     }
 }
 
-fn rejection(response: &Response<Bytes>, rejected_count: &str) -> Option<&'static str> {
+fn rejection(response: &Response<Bytes>, rejected_count_field: &str) -> Option<&'static str> {
     if !response.status().is_success() {
         return Some("http_status");
     }
@@ -286,7 +290,7 @@ fn rejection(response: &Response<Bytes>, rejected_count: &str) -> Option<&'stati
         return Some("invalid_response");
     };
     let count = fields
-        .get(rejected_count)
+        .get(rejected_count_field)
         .filter(|value| !value.is_null())?;
     match count.as_u64().or_else(|| count.as_str()?.parse().ok()) {
         Some(0) => None,

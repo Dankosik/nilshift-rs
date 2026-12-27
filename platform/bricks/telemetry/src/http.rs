@@ -28,7 +28,7 @@ use {
     std::time::Duration,
 };
 
-use crate::{Providers, TELEMETRY_TARGET, Telemetry};
+use crate::{TELEMETRY_TARGET, Telemetry};
 
 #[derive(Clone, Copy)]
 enum ResponseOutcome {
@@ -48,18 +48,12 @@ impl ResponseOutcome {
 impl Telemetry {
     pub fn observe(&self, app: Router, is_admission_rejected: fn(&Response) -> bool) -> Router {
         let service = self.service;
-        #[cfg(not(feature = "otlp"))]
-        let Providers::Local(traces) = &self.providers;
+        let tracer = self.traces.tracer("telemetry");
         #[cfg(feature = "otlp")]
-        let (traces, metrics) = match &self.providers {
-            Providers::Local(traces) => (traces, None),
-            Providers::Otlp {
-                traces, metrics, ..
-            } => (traces, Some(metrics)),
-        };
-        let tracer = traces.tracer("telemetry");
-        #[cfg(feature = "otlp")]
-        let response_telemetry = metrics.map(HttpResponseTelemetry::new);
+        let response_telemetry = self
+            .export
+            .as_ref()
+            .map(|export| HttpResponseTelemetry::new(&export.metrics));
 
         app.layer(middleware::from_fn(move |request: Request, next: Next| {
             let start = Instant::now();

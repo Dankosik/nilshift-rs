@@ -498,6 +498,7 @@ async fn withdrawal_disables_reuse_even_with_capacity_and_drains_accepted_reques
         assert!(entered.notified().now_or_never().is_none());
         release.notify_one();
         assert!(reply(active, 200).await.ends_with("done"));
+        request(addr, "GET /readyz", 503).await;
     })
     .await
     .unwrap();

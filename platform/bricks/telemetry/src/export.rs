@@ -255,20 +255,20 @@ impl HttpClient for CollectorClient {
         let result = self
             .runtime
             .spawn(async move {
-                let Some(&deadline) = cutoff.get() else {
-                    return client.send_bytes(request).await;
-                };
-                if Instant::now() >= deadline {
-                    return Err("export deadline elapsed".into());
+                let send = client.send_bytes(request);
+                match cutoff.get() {
+                    None => send.await,
+                    Some(&deadline) if Instant::now() >= deadline => return Err("deadline"),
+                    Some(&deadline) => timeout_at(deadline, send).await.map_err(|_| "deadline")?,
                 }
-                timeout_at(deadline, client.send_bytes(request)).await?
+                .map_err(|_| "transport")
             })
             .await?;
-        let reason = match &result {
-            Err(_) => "transport",
-            Ok(response) => match rejection(response, rejected_count) {
+        let reason = match result {
+            Err(reason) => reason,
+            Ok(response) => match rejection(&response, rejected_count) {
                 Some(reason) => reason,
-                None => return result,
+                None => return Ok(response),
             },
         };
         tracing::warn!(target: TELEMETRY_TARGET, service = self.service, event = "export_failed", signal, reason);
@@ -305,6 +305,43 @@ fn rejection(response: &Response<Bytes>, rejected_count: &str) -> Option<&'stati
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn expired_cleanup_is_distinct_from_a_transport_failure() {
+        let tls = ClientConfig::builder_with_provider(aws_lc_rs::default_provider().into())
+            .with_protocol_versions(&[&TLS13])
+            .unwrap()
+            .with_root_certificates(RootCertStore::empty())
+            .with_no_client_auth();
+        let client = CollectorClient {
+            service: "test",
+            runtime: Handle::current(),
+            client: Client::builder()
+                .tls_backend_preconfigured(tls)
+                .no_proxy()
+                .timeout(Duration::from_secs(3))
+                .build()
+                .unwrap(),
+            deadline: Arc::default(),
+        };
+        let invalid = Request::post("/v1/traces").body(Bytes::new()).unwrap();
+        let error = client.send_bytes(invalid).await.unwrap_err();
+        assert_eq!(error.to_string(), "transport");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("https://{}/v1/traces", listener.local_addr().unwrap());
+        let request = || Request::post(&url).body(Bytes::new()).unwrap();
+        let deadline = Instant::now() + Duration::from_millis(500);
+        client.deadline.set(deadline).unwrap();
+        let (accepted, result) = tokio::join!(
+            timeout_at(deadline, listener.accept()),
+            client.send_bytes(request()),
+        );
+        let _connection = accepted.unwrap().unwrap();
+        assert_eq!(result.unwrap_err().to_string(), "deadline");
+        let error = client.send_bytes(request()).await.unwrap_err();
+        assert_eq!(error.to_string(), "deadline");
+    }
 
     #[test]
     fn collector_origin_requires_a_host_and_a_usable_port() {

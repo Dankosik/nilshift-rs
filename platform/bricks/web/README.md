@@ -47,7 +47,11 @@ When a phase change and the old timer are both ready, the deadline watcher proce
 
 `Server::serve` takes a bound listener and a future yielding the signal's Tokio instant. Resolving it closes admission, including on existing connections. During withdrawal, GET /livez returns 200 and GET /readyz returns 503 on accepted connections. Readiness observes application capacity without taking a permit. New probe connections share the same socket limit as clients and can wait through withdrawal if all slots are occupied.
 
+Readiness checks available capacity before checking whether admission is closed. Returning a permit can increase the available count after closure. Checking closure last keeps that return from making a withdrawing server appear ready.
+
 At the end of withdrawal the server drops the listener, cancels incomplete TLS handshakes and requests graceful HTTP shutdown. All connections share one drain deadline measured from the signal plus withdrawal and drain. A late completion fails the drain even when the supervisor runs later. A timeout after a terminal accept error retains the I/O category. Dropping the connection tasks requests cancellation and cannot interrupt arbitrary synchronous work.
+
+If the listener fails during withdrawal, draining starts immediately and keeps the signal-based deadline. If it fails before a signal, the drain budget starts at the failure.
 
 The accept loop owns the only watch sender and gives each connection a cloned receiver. After closing the listener, it drops the sender to wake TLS handshakes and HTTP connections waiting on `changed()`.
 

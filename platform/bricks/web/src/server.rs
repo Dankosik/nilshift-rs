@@ -168,49 +168,52 @@ impl Server {
         }
         let (drain_tx, drain_rx) = watch::channel(());
         let mut connections = JoinSet::new();
-        let mut withdrawal = pin!(async {
-            let received_at = shutdown_signal_at.await;
-            request_slots.close();
-            let deadline = received_at + withdraw;
-            sleep_until(deadline).await;
-            deadline
-        });
-        let (drain_budget_origin, listener_error) = loop {
-            let accepted = tokio::select! {
-                biased;
-                deadline = &mut withdrawal => break (deadline, None),
-                _ = connections.join_next(), if !connections.is_empty() => continue,
-                result = listener.accept(), if connections.len() < max_connections => result,
-            };
-            match accepted {
-                Ok((socket, _)) => {
-                    connections.spawn(connection(
-                        socket,
-                        app.clone(),
-                        transport.clone(),
-                        timeouts,
-                        drain_rx.clone(),
-                    ));
-                }
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::ConnectionAborted
-                            | io::ErrorKind::ConnectionReset
-                            | io::ErrorKind::Interrupted
-                    ) =>
-                {
-                    continue;
-                }
-                Err(error) => {
-                    request_slots.close();
-                    break (Instant::now(), Some(error.kind()));
+        let mut withdrawal_end = None;
+        let listener_error = {
+            let mut withdrawal = pin!(async {
+                let received_at = shutdown_signal_at.await;
+                request_slots.close();
+                let deadline = received_at + withdraw;
+                withdrawal_end = Some(deadline);
+                sleep_until(deadline).await;
+            });
+            loop {
+                let accepted = tokio::select! {
+                    biased;
+                    _ = &mut withdrawal => break None,
+                    _ = connections.join_next(), if !connections.is_empty() => continue,
+                    result = listener.accept(), if connections.len() < max_connections => result,
+                };
+                match accepted {
+                    Ok((socket, _)) => {
+                        connections.spawn(connection(
+                            socket,
+                            app.clone(),
+                            transport.clone(),
+                            timeouts,
+                            drain_rx.clone(),
+                        ));
+                    }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::ConnectionAborted
+                                | io::ErrorKind::ConnectionReset
+                                | io::ErrorKind::Interrupted
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(error) => {
+                        request_slots.close();
+                        break Some(error.kind());
+                    }
                 }
             }
         };
+        let deadline = withdrawal_end.unwrap_or_else(Instant::now) + drain;
         drop(listener);
         drop(drain_tx);
-        let deadline = drain_budget_origin + drain;
         if !drained_by(connections, deadline).await {
             return Err(listener_error.map_or(
                 ServerError::DrainTimeout,

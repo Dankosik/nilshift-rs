@@ -107,7 +107,8 @@ def identity(directory: Path) -> ssl.SSLContext:
 
 
 def settings(
-    *, port: int = 0, tls: bool = False, request_ms: int = 1500, connections: int = 8
+    *, port: int = 0, tls: bool = False, request_ms: int = 1500, connections: int = 8,
+    max_in_flight: int = 1,
 ) -> str:
     transport = (
         """
@@ -123,7 +124,7 @@ handshake_timeout_ms = 250
 [server]
 listen = "{HOST}:{port}"
 max_connections = {connections}
-max_in_flight = 1
+max_in_flight = {max_in_flight}
 max_body_bytes = 64
 header_timeout_ms = 250
 request_timeout_ms = {request_ms}
@@ -157,11 +158,13 @@ class ProcessTests(unittest.TestCase):
         port: int = 0,
         request_ms: int = 1500,
         connections: int = 8,
+        max_in_flight: int = 1,
         launcher: tuple[str, ...] = (),
     ) -> None:
         self.budget = (WITHDRAW_MS + request_ms + WRITE_MS + CLEANUP_MS) / 1000
         config = settings(
-            port=port, tls=binary == self.https, request_ms=request_ms, connections=connections
+            port=port, tls=binary == self.https, request_ms=request_ms, connections=connections,
+            max_in_flight=max_in_flight,
         )
         (self.root / "service.toml").write_text(config)
         self.out = self.root / "stdout"
@@ -182,6 +185,7 @@ class ProcessTests(unittest.TestCase):
         port: int = 0,
         request_ms: int = 1500,
         connections: int = 8,
+        max_in_flight: int = 1,
         launcher: tuple[str, ...] = (),
     ) -> None:
         self.err = self.root / "stderr"
@@ -191,6 +195,7 @@ class ProcessTests(unittest.TestCase):
                 port=port,
                 request_ms=request_ms,
                 connections=connections,
+                max_in_flight=max_in_flight,
                 stderr=err.fileno(),
                 launcher=launcher,
             )
@@ -340,6 +345,24 @@ class ProcessTests(unittest.TestCase):
         start = time.monotonic()
         self.exhaust_descriptors()
         self.finish(start, outcome="drain_timeout", markers=b"blocked\n", io_error="TooManyOpenFiles")
+
+    def test_listener_failure_during_withdrawal_keeps_signal_deadline(self) -> None:
+        self.start(
+            self.fixture,
+            connections=32,
+            max_in_flight=2,
+            request_ms=250,
+            launcher=("/bin/sh", "-c", 'ulimit -n 32 && exec "$@"', "limited-server"),
+        )
+        self.connect().request("POST", "/stuck")
+        self.wait_for(self.out, b"blocked\n")
+        probe = self.connect()
+        self.probe(probe, "/readyz")
+        start = self.terminate()
+        self.await_readiness(probe, 503)
+        self.exhaust_descriptors()
+        self.finish(start, outcome="drain_timeout", markers=b"blocked\n", io_error="TooManyOpenFiles")
+        self.assertGreaterEqual(time.monotonic() - start, self.budget - CLEANUP_MS / 1000)
 
     def test_runtime_panic_drains_the_sanitized_event(self) -> None:
         (self.root / "service.toml").write_text(settings())

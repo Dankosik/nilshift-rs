@@ -16,6 +16,7 @@ test-process:
     python3 -X dev tests/process/test_process.py
 
 test-otlp:
+    cargo test --locked -p telemetry --features otlp --lib
     cargo build --locked -p standalone --features tls,otlp
     target=$(cargo metadata --locked --no-deps --format-version 1 | jq -er .target_directory) && python3 dev/otlp.py "$target/debug/standalone"
 

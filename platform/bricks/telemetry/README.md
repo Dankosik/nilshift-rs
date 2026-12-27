@@ -39,7 +39,7 @@ OTLP/HTTP JSON goes to `/v1/traces` and `/v1/metrics`. The SDK merges environmen
 
 The batch processor queues 256 spans, exports up to 64 at once and drops excess spans. Metrics aggregate separately. The duration histogram records seconds through response creation. The failure counter includes 4xx and 5xx responses, with `outcome=admission_rejected` for capacity and withdrawal refusals. Each send has a timeout and no OTLP retries. Loss or delay at the collector leaves admission and readiness unchanged.
 
-Check `export_failed` for individual send failures, including final batches. The event names the signal and a bounded reason (`transport`, `http_status`, `invalid_response` or `partial_success`). Collector messages and response bodies stay out of service logs. A collector can reject a trace batch even when the SDK returns success from its shutdown call.
+Check `export_failed` for individual send failures, including final batches. The event names the signal and a bounded reason (`transport`, `deadline`, `http_status`, `invalid_response` or `partial_success`). The `deadline` reason means the shared cleanup cutoff prevented a send or ended its wait. The HTTP client's own timeout counts as `transport`. Collector messages and response bodies stay out of service logs. A collector can reject a trace batch even when the SDK returns success from its shutdown call.
 
 Both SDK shutdown calls run concurrently on blocking threads. They share the time before the local log reserve with runtime shutdown. The SDK metric reader also caps its own shutdown wait at five seconds. The adapter stops starting sends at the shared cutoff even when a caller keeps the runtime alive. A send already in progress can outlive that wait.
 

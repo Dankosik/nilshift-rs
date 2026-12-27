@@ -56,7 +56,7 @@ pub(super) async fn admit(
         )
             .into_response(),
         LIVE_PATH => ().into_response(),
-        READY_PATH if request_slots.is_closed() || request_slots.available_permits() == 0 => {
+        READY_PATH if request_slots.available_permits() == 0 || request_slots.is_closed() => {
             rejected()
         }
         READY_PATH => ().into_response(),

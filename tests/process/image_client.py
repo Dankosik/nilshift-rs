@@ -43,7 +43,15 @@ def double(payload, status, expected):
 
 def hold():
     held = connect()
-    held.request("POST", "/v1/double", b"{", {**headers, "Content-Length": "11"})
+    held.request(
+        "POST",
+        "/v1/double",
+        headers={**headers, "Content-Length": "11", "Expect": "100-continue"},
+    )
+    with held.sock.makefile("rb") as response:
+        assert response.readline() == b"HTTP/1.1 100 Continue\r\n"
+        assert response.readline() == b"\r\n"
+    held.send(b"{")
     probe("/readyz", 503)
     return held
 
@@ -58,7 +66,9 @@ def release(held):
 if __name__ == "__main__":
     expected = b"/app\0--config\0/run/nilshift/service.toml\0"
     if not __debug__ or Path("/proc/1/cmdline").read_bytes() != expected:
-        raise RuntimeError("Run this client with assertions in the standalone PID namespace")
+        raise RuntimeError(
+            "Run this client with assertions in the standalone PID namespace"
+        )
     assert Path("/proc/1").stat().st_uid == os.getuid() == 65532
     headers = {"Content-Type": "application/json"}
     client = connect()

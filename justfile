@@ -16,7 +16,7 @@ test-process:
     python3 -B -X dev tests/process/test_process.py
 
 test-otlp:
-    cargo test --locked -p telemetry --features otlp --lib
+    cargo test --locked -p http-api -p web -p telemetry --all-features --lib
     python3 -B tests/process/otlp.py
 
 test-integration:

@@ -34,11 +34,11 @@ Run `just verify` for the full sequence used by the [pull request workflow](.git
 | --- | --- |
 | `just check` | Dependency boundaries (`just layers`), formatting, Clippy, workspace tests including the Phase 0 HTTP probe, shell checks |
 | `just test-process` | Real HTTP and HTTPS processes, invalid startup, saturation, signals and drain deadlines |
-| `just test-otlp` | A local HTTPS collector, exported data, outages and bounded shutdown |
+| `just test-otlp` | Library tests with TLS and OTLP enabled, a local HTTPS collector, exported data, outages and bounded shutdown |
 | `just artifacts` | Locked fetch, then offline native release builds and inspection of dependency trees, link maps, symbols and strings for three probes and three service profiles |
 | `just test-integration` | Disposable PostgreSQL, roles, migrations, competing writers, lost replies, worker death and recovery |
 | `just test-image` | The database suite with an extra non-root producer write, then standalone images with loopback HTTP, TLS and TLS plus OTLP |
-| `just test-adoption` | A renamed service in an isolated product workspace with its own lockfile, offline tests and a live request |
+| `just test-adoption` | A renamed service and the service guide's Rust example in an isolated workspace with its own lockfile, offline tests, rejected settings and live requests |
 
 `just test-process` and `just test-otlp` can run concurrently in the same checkout. They share Cargo's intermediate build cache. Each test run builds its executables in separate temporary target directories so a different feature selection cannot replace a running suite's binary.
 

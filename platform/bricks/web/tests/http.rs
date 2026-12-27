@@ -98,7 +98,13 @@ async fn native_bytes_and_json_share_the_configured_body_limit() {
         for path in ["/bytes", "/json"] {
             let headers = format!("POST {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\n");
             let exact = send(addr, &format!("{headers}Content-Length: 2\r\n\r\n{{}}")).await;
-            assert!(reply(exact, 200).await.ends_with("\r\n\r\n{}"));
+            let response = reply(exact, 200).await;
+            let (_, body) = response.split_once("\r\n\r\n").unwrap();
+            if path == "/bytes" {
+                assert_eq!(body, "{}");
+            } else {
+                assert_eq!(serde_json::from_str::<Value>(body).unwrap(), serde_json::json!({}));
+            }
             for upload in [
                 "Content-Length: 3\r\n\r\n{} ",
                 "Transfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n1\r\n \r\n0\r\n\r\n",
@@ -153,7 +159,61 @@ async fn json_requests_require_an_object_but_responses_can_be_arrays() {
         let (headers, body) = response.split_once("\r\n\r\n").unwrap();
         assert!(headers.contains("content-type: application/json"));
         assert!(headers.contains("cache-control: no-store"));
-        assert_eq!(body, "[{}]");
+        assert_eq!(serde_json::from_str::<Value>(body).unwrap(), serde_json::json!([{}]));
+        stop.send(Instant::now()).unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn unrepresentable_json_is_a_sanitized_server_error() {
+    let app = Router::new().route(
+        "/invalid",
+        get(|| async { JsonResponse(std::collections::BTreeMap::from([((1, 2), "private")])) }),
+    );
+    run(app, limits(), async |addr, stop| {
+        let response = request(addr, "GET /invalid", 500).await;
+        problem(&response, 500, "internal");
+        assert!(!response.contains("private"));
+        stop.send(Instant::now()).unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_handler_finishing_in_a_late_poll_cannot_return_success() {
+    let app = Router::new().route(
+        "/late",
+        get(|| async {
+            tokio::task::block_in_place(|| std::thread::sleep(Duration::from_millis(80)));
+            "late success"
+        }),
+    );
+    let limits = Limits {
+        request_timeout: Duration::from_millis(30),
+        ..limits()
+    };
+    run(app, limits, async |addr, stop| {
+        problem(&request(addr, "GET /late", 503).await, 503, "unavailable");
+        stop.send(Instant::now()).unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn header_size_is_limited_to_32_kib() {
+    run(Router::new(), limits(), async |addr, stop| {
+        for (kib, status) in [(31, 200), (33, 431)] {
+            let raw = format!(
+                "GET /livez HTTP/1.1\r\nHost: localhost\r\nX-Test: {}\r\n\r\n",
+                "a".repeat(kib * 1024)
+            );
+            let mut socket = BufReader::new(send(addr, &raw).await);
+            headers(&mut socket, status).await;
+        }
         stop.send(Instant::now()).unwrap();
     })
     .await

@@ -16,6 +16,17 @@ pub enum Outcome {
 
 pub type Reply = oneshot::Receiver<Result<Outcome, Error>>;
 
+#[derive(Debug)]
+pub struct UnobservedWriteOutcome;
+
+impl std::fmt::Display for UnobservedWriteOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("unobserved write outcome")
+    }
+}
+
+impl std::error::Error for UnobservedWriteOutcome {}
+
 pub struct Commands {
     pool: PgPool,
     queue: Client,
@@ -45,7 +56,7 @@ impl Commands {
         self.active.spawn(async move {
             let result = execute(&pool, &queue, key, action, &send).await;
             match send.send(result) {
-                Err(Ok(Outcome::CommitUnknown) | Err(_)) => Err("unobserved write outcome".into()),
+                Err(Ok(Outcome::CommitUnknown) | Err(_)) => Err(UnobservedWriteOutcome.into()),
                 _ => Ok(()),
             }
         });

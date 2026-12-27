@@ -152,15 +152,50 @@ mod tests {
     use axum::{body::Body, http::header, routing::get};
     use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
-    #[tokio::test]
-    async fn intermediate_flush_does_not_end_the_write_budget() {
+    #[tokio::test(start_paused = true)]
+    async fn another_header_fragment_does_not_restart_the_budget() {
+        let timeouts = Http1Timeouts {
+            header_timeout: Duration::from_secs(1),
+            write_timeout: Duration::from_secs(1),
+            idle_timeout: Duration::from_secs(5),
+        };
+        let (mut client, server) = duplex(1024);
+        let (_drain, receiver) = watch::channel(());
+        let session = serve(server, Router::new(), timeouts, receiver);
+        let fragments = async {
+            client
+                .write_all(b"GET / HTTP/1.1\r\nHost: loc")
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            client.write_all(b"al").await.unwrap();
+            assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+        };
+        let start = Instant::now();
+        tokio::time::timeout(Duration::from_millis(1200), async {
+            tokio::join!(session, fragments);
+        })
+        .await
+        .unwrap();
+        assert!(start.elapsed() >= timeouts.header_timeout);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn intermediate_and_final_flush_share_one_write_budget() {
+        use futures_util::{StreamExt, stream};
+
         let app = Router::new().route(
             "/",
             get(|| async {
-                let chunks = [vec![1u8; 512 * 1024], vec![2u8; 1024 * 1024]];
-                let length = chunks.iter().map(Vec::len).sum::<usize>();
-                let body =
-                    Body::from_stream(futures_util::stream::iter(chunks.map(Ok::<_, io::Error>)));
+                let first = vec![1u8; 512 * 1024];
+                let last = vec![2u8; 1024 * 1024];
+                let length = first.len() + last.len();
+                let chunks =
+                    stream::once(async { Ok::<_, io::Error>(first) }).chain(stream::once(async {
+                        tokio::time::sleep(Duration::from_millis(60)).await;
+                        Ok(last)
+                    }));
+                let body = Body::from_stream(chunks);
                 ([(header::CONTENT_LENGTH, length.to_string())], body)
             }),
         );
@@ -175,12 +210,14 @@ mod tests {
             .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
             .await
             .unwrap();
+        let start = Instant::now();
         tokio::time::timeout(
-            Duration::from_secs(1),
+            Duration::from_millis(130),
             serve(server, app, timeouts, receiver),
         )
         .await
         .unwrap();
+        assert!(start.elapsed() >= timeouts.write_timeout);
         let mut partial = Vec::new();
         client.read_to_end(&mut partial).await.unwrap();
         assert!(partial.starts_with(b"HTTP/1.1 200 "));

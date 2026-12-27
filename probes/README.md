@@ -11,7 +11,7 @@ Run from the [workspace root](../README.md). Use a local Docker daemon. Each dat
 | Command | Evidence to look for |
 | --- | --- |
 | `just check` | Five mounted HTTP and socket checks, formatting, Clippy and shell validation. The database suite is separate |
-| `just test-integration` | One competing-migration test, seven recovery tests and explicit database assertions at the process boundary |
+| `just test-integration` | One competing-migration test, eight recovery tests and explicit database assertions at the process boundary |
 | `just artifacts` | Three separate release builds. The native output directory retains the dependency trees, link maps, symbols and printable strings |
 | `just test-image` | A fresh producer image and the database suite with an extra command executed inside that image |
 

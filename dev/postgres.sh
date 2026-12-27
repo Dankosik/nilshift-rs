@@ -167,7 +167,7 @@ fi
 sql <<'SQL'
 CREATE TABLE accepted_requests (id bigint PRIMARY KEY);
 INSERT INTO accepted_requests SELECT generate_series(101,104);
-INSERT INTO accepted_requests VALUES (106);
+INSERT INTO accepted_requests VALUES (106), (107);
 ALTER TABLE commands ADD CONSTRAINT accepted_only FOREIGN KEY (request_key)
     REFERENCES accepted_requests (id) DEFERRABLE INITIALLY DEFERRED NOT VALID;
 CREATE FUNCTION pause_commit() RETURNS trigger LANGUAGE plpgsql AS $$

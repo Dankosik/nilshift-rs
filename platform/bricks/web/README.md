@@ -1,6 +1,6 @@
 # Serving finite HTTP/1.1 requests
 
-The HTTP assembly supplies limits, a transport and a ready Axum router to `Server::new` before binding. The constructor returns `InvalidLimits` if validation fails. A running server reports `ServerError` through `serve`.
+The HTTP assembly supplies limits, a transport and a ready Axum router to `Server::new` before binding. The constructor returns `InvalidLimits` for invalid numeric limits, including timeouts, or an unsupported ALPN protocol in the TLS configuration. A running server reports `ServerError` through `serve`.
 
 When using `web` directly, enable Axum's `matched-path` feature if your observer reads `MatchedPath`. For TLS, enable `web/tls` and choose the Rustls provider when building your `ServerConfig`. Leave ALPN empty or advertise only `http/1.1`. The standard assembly gets these choices from `telemetry` and `tls`.
 

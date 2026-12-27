@@ -148,28 +148,42 @@ impl Server {
             sleep_until(deadline).await;
             deadline
         });
-        let (drain_start, outcome) = loop {
-            tokio::select! {
+        let (drain_budget_origin, outcome) = loop {
+            let accepted = tokio::select! {
                 biased;
                 deadline = &mut withdraw => break (deadline, Ok(())),
-                _ = connections.join_next(), if !connections.is_empty() => {}
-                socket = listener.accept(), if connections.len() < limits.max_connections => {
-                    match socket {
-                        Ok((socket, _)) => {
-                            connections.spawn(connection(socket, app.clone(), transport.clone(), limits, drain_rx.clone()));
-                        }
-                        Err(error) if matches!(error.kind(), io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset | io::ErrorKind::Interrupted) => continue,
-                        Err(error) => {
-                            request_slots.close();
-                            break (Instant::now(), Err(ServerError::Listener(error.kind())));
-                        }
-                    }
+                _ = connections.join_next(), if !connections.is_empty() => continue,
+                result = listener.accept(), if connections.len() < limits.max_connections => result,
+            };
+            match accepted {
+                Ok((socket, _)) => {
+                    connections.spawn(connection(
+                        socket,
+                        app.clone(),
+                        transport.clone(),
+                        limits,
+                        drain_rx.clone(),
+                    ));
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::ConnectionAborted
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue;
+                }
+                Err(error) => {
+                    request_slots.close();
+                    break (Instant::now(), Err(ServerError::Listener(error.kind())));
                 }
             }
         };
         drop(listener);
         drop(drain_tx);
-        timeout_at(drain_start + limits.drain, async {
+        timeout_at(drain_budget_origin + limits.drain, async {
             while connections.join_next().await.is_some() {}
         })
         .await

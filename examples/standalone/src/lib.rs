@@ -3,7 +3,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 use web::{JsonObject, JsonResponse};
 
 pub fn router() -> Router {
-    Router::new().route("/v1/double", post(double))
+    Router::new()
+        .route("/v1/double", post(double))
+        .with_state(())
 }
 
 #[derive(Deserialize)]

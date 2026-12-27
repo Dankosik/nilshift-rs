@@ -47,7 +47,11 @@ pub(super) async fn admit(
     request: Request,
     next: Next,
 ) -> Response {
-    let body_ended = Arc::new(AtomicBool::new(request.body().is_end_stream()));
+    let body_end = if request.body().is_end_stream() {
+        BodyEnd::Complete
+    } else {
+        BodyEnd::Tracking(Arc::new(AtomicBool::new(false)))
+    };
     let mut response = match request.uri().path() {
         LIVE_PATH | READY_PATH if request.method() != PROBE_METHOD => (
             [(header::ALLOW, PROBE_METHOD.as_str())],
@@ -61,10 +65,10 @@ pub(super) async fn admit(
                 drop(permit);
                 ().into_response()
             }
-            Ok(_permit) => run_request(request, next, limits, &body_ended).await,
+            Ok(_permit) => run_request(request, next, limits, &body_end).await,
         },
     };
-    if !body_ended.load(Ordering::Relaxed) {
+    if !body_end.is_complete() {
         response
             .headers_mut()
             .insert(header::CONNECTION, HeaderValue::from_static("close"));
@@ -73,18 +77,20 @@ pub(super) async fn admit(
 }
 
 async fn run_request(
-    request: Request,
+    mut request: Request,
     next: Next,
     limits: RequestLimits,
-    body_ended: &Arc<AtomicBool>,
+    body_end: &BodyEnd,
 ) -> Response {
     let deadline = Instant::now() + limits.request_timeout;
-    let mut request = request.map(|body| {
-        Body::new(EndTrackingBody {
-            body,
-            body_ended: body_ended.clone(),
-        })
-    });
+    if let BodyEnd::Tracking(body_ended) = body_end {
+        request = request.map(|body| {
+            Body::new(EndTrackingBody {
+                body,
+                body_ended: body_ended.clone(),
+            })
+        });
+    }
     request
         .extensions_mut()
         .insert(BodyLimit(limits.max_body_bytes));
@@ -93,7 +99,7 @@ async fn run_request(
         Ok(Err(_)) => Problem::Internal.into_response(),
         Ok(Ok(reply)) if Instant::now() < deadline => reply,
         Ok(Ok(_)) | Err(_) => {
-            let problem = if body_ended.load(Ordering::Relaxed) {
+            let problem = if body_end.is_complete() {
                 Problem::Unavailable
             } else {
                 Problem::RequestTimeout
@@ -107,6 +113,20 @@ fn rejected() -> Response {
     let mut response = Problem::Unavailable.into_response();
     response.extensions_mut().insert(AdmissionRejected);
     response
+}
+
+enum BodyEnd {
+    Complete,
+    Tracking(Arc<AtomicBool>),
+}
+
+impl BodyEnd {
+    fn is_complete(&self) -> bool {
+        match self {
+            Self::Complete => true,
+            Self::Tracking(ended) => ended.load(Ordering::Relaxed),
+        }
+    }
 }
 
 struct EndTrackingBody {

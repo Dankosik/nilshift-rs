@@ -103,6 +103,10 @@ async fn requires_one_closed_object_with_an_integer_token() {
 #[tokio::test]
 async fn only_json_with_optional_utf8_is_supported() {
     for media in [
+        "Application/JSON",
+        "application/json;charset=utf-8",
+        "application/json;  charset=utf-8",
+        "application/json; \tcharset=utf-8",
         "application/json ; charset=utf-8",
         "application/json;\tcharset=utf-8",
         "Application/JSON; CHARSET=Utf-8",
@@ -124,6 +128,8 @@ async fn only_json_with_optional_utf8_is_supported() {
         Request::post("/v1/double"),
         Request::post("/v1/double").header(header::CONTENT_TYPE, "text/json"),
         Request::post("/v1/double").header(header::CONTENT_TYPE, "application/problem+json"),
+        Request::post("/v1/double").header(header::CONTENT_TYPE, "application/jsonx"),
+        Request::post("/v1/double").header(header::CONTENT_TYPE, "application/json; charset"),
         Request::post("/v1/double")
             .header(header::CONTENT_TYPE, "application/json; charset=latin1"),
         Request::post("/v1/double").header(header::CONTENT_TYPE, "application/json; foo=bar"),

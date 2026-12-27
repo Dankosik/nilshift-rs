@@ -176,14 +176,16 @@ async fn malformed_and_ambiguous_parents_start_independent_traces() {
     let log = Log::default();
     let _capture = log.capture();
     let app = app();
-    for parent in [
+    let parents = [
         "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01",
         "00-4bf92f3577b34da6a3ce929d0e0e4736-f-01",
         "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-0A",
         "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-+1",
         "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-",
+        "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-1 -extra",
         PARENT,
-    ] {
+    ];
+    for parent in parents {
         let mut req = request(Some(parent));
         if parent == PARENT {
             req.headers_mut()
@@ -199,14 +201,14 @@ async fn malformed_and_ambiguous_parents_start_independent_traces() {
         assert_ne!(id, "00000000000000000000000000000000");
         ids.insert(id);
     }
-    assert_eq!(ids.len(), 6);
+    assert_eq!(ids.len(), parents.len());
 }
 
 #[tokio::test]
 async fn future_traceparent_version_accepts_an_extension() {
     let log = Log::default();
     let _capture = log.capture();
-    let parent = " 01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-EXTRA+ ";
+    let parent = " 01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-EXTRA+-more-data ";
     app().oneshot(request(Some(parent))).await.unwrap();
 
     let events = log.events();

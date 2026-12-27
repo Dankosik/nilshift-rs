@@ -272,6 +272,27 @@ async fn headers(socket: &mut BufReader<TcpStream>, status: u16) {
 }
 
 #[tokio::test]
+async fn empty_body_timeout_keeps_the_connection_reusable() {
+    let app = Router::new().route("/wait", get(std::future::pending::<()>));
+    let limits = Limits {
+        request_timeout: Duration::from_millis(100),
+        ..limits()
+    };
+    run(app, limits, async |addr, stop| {
+        let requests = concat!(
+            "GET /wait HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            "GET /livez HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        let responses = reply(send(addr, requests).await, 503).await;
+        let (timed_out, _) = responses.split_once("HTTP/1.1 200 OK\r\n").unwrap();
+        problem(timed_out, 503, "unavailable");
+        stop.send(Instant::now()).unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn idle_and_partial_headers_release_the_only_socket() {
     let limits = Limits {
         max_connections: 1,

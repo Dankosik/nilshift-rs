@@ -2,9 +2,9 @@ use std::error::Error;
 
 use axum::{
     Router,
-    body::to_bytes,
+    body::{Body, to_bytes},
     extract::{FromRequest, Request},
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use http_body_util::LengthLimitError;
@@ -18,7 +18,10 @@ mod server;
 pub use admission::was_admission_rejected;
 pub use server::{InvalidLimits, Limits, Server, ServerError, Transport};
 
-const NO_STORE: (header::HeaderName, &str) = (header::CACHE_CONTROL, "no-store");
+const JSON: HeaderValue = HeaderValue::from_static("application/json");
+const PROBLEM_JSON: HeaderValue = HeaderValue::from_static("application/problem+json");
+const NO_STORE: (header::HeaderName, HeaderValue) =
+    (header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
 
 #[derive(Clone, Copy)]
 pub struct BodyLimit(pub usize);
@@ -70,8 +73,8 @@ impl IntoResponse for Problem {
         });
         (
             status,
-            [(header::CONTENT_TYPE, "application/problem+json"), NO_STORE],
-            body.to_string(),
+            [(header::CONTENT_TYPE, PROBLEM_JSON), NO_STORE],
+            Body::from(body.to_string()),
         )
             .into_response()
     }
@@ -82,7 +85,7 @@ impl<T: Serialize> IntoResponse for JsonResponse<T> {
         let Ok(body) = serde_json::to_vec(&self.0) else {
             return Problem::Internal.into_response();
         };
-        ([(header::CONTENT_TYPE, "application/json"), NO_STORE], body).into_response()
+        ([(header::CONTENT_TYPE, JSON), NO_STORE], Body::from(body)).into_response()
     }
 }
 
@@ -135,10 +138,16 @@ fn has_supported_json_headers(headers: &HeaderMap) -> bool {
     if types.next().is_some() || headers.contains_key(header::CONTENT_ENCODING) {
         return false;
     }
+    if value.as_bytes().eq_ignore_ascii_case(JSON.as_bytes()) {
+        return true;
+    }
     let Ok(value) = value.to_str() else {
         return false;
     };
-    let media = if let Some((kind, params)) = value.split_once(';') {
+    let Some((kind, params)) = value.split_once(';') else {
+        return false;
+    };
+    let media = if kind.ends_with([' ', '\t']) || params.trim_start_matches(' ').starts_with('\t') {
         let kind = kind.trim_end_matches([' ', '\t']);
         let params = params.trim_start_matches([' ', '\t']);
         format!("{kind};{params}").parse::<mime::Mime>()
@@ -149,7 +158,7 @@ fn has_supported_json_headers(headers: &HeaderMap) -> bool {
         return false;
     };
     let mut params = media.params();
-    media.essence_str() == "application/json"
+    media.essence_str().as_bytes() == JSON.as_bytes()
         && params
             .next()
             .is_none_or(|pair| pair == (mime::CHARSET, mime::UTF_8))

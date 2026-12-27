@@ -1,4 +1,4 @@
-use std::{collections::HashMap, time::Instant};
+use std::time::Instant;
 
 use axum::{
     Router,
@@ -10,7 +10,7 @@ use axum::{
 use opentelemetry::{
     Context,
     context::FutureExt,
-    propagation::TextMapPropagator,
+    propagation::{Extractor, TextMapPropagator},
     trace::{Span, SpanKind, TraceContextExt, Tracer, TracerProvider},
 };
 use opentelemetry_sdk::propagation::TraceContextPropagator;
@@ -61,10 +61,8 @@ impl Telemetry {
 
         app.layer(middleware::from_fn(move |request: Request, next: Next| {
             let start = Instant::now();
-            let route = request.extensions().get::<MatchedPath>().cloned();
+            let route = request.extensions().get::<MatchedPath>();
             let method = method_label(request.method());
-            #[cfg(feature = "otlp")]
-            let response_telemetry = response_telemetry.clone();
             let parent = parent_context(request.headers());
             let span = tracer
                 .span_builder("http.request")
@@ -76,10 +74,14 @@ impl Telemetry {
                 "http.request",
                 service,
                 method,
-                route = route.as_ref().map(MatchedPath::as_str),
+                route = route.map(MatchedPath::as_str),
                 trace_id = %span.span_context().trace_id(),
                 span_id = %span.span_context().span_id(),
             );
+            #[cfg(feature = "otlp")]
+            let recording = response_telemetry
+                .as_ref()
+                .map(|metrics| (metrics.clone(), route.cloned()));
             async move {
                 let response = next.run(request).await;
                 let outcome = if is_admission_rejected(&response) {
@@ -89,7 +91,7 @@ impl Telemetry {
                 };
                 let elapsed = start.elapsed();
                 #[cfg(feature = "otlp")]
-                if let Some(telemetry) = response_telemetry {
+                if let Some((telemetry, route)) = recording {
                     telemetry.record_response(
                         method,
                         route.as_ref().map(MatchedPath::as_str),
@@ -128,17 +130,30 @@ fn method_label(method: &Method) -> &'static str {
     }
 }
 
+const TRACEPARENT: &str = "traceparent";
+
+struct TraceParent<'a>(&'a str);
+
+impl Extractor for TraceParent<'_> {
+    fn get(&self, key: &str) -> Option<&str> {
+        key.eq_ignore_ascii_case(TRACEPARENT).then_some(self.0)
+    }
+
+    fn keys(&self) -> Vec<&str> {
+        vec![TRACEPARENT]
+    }
+}
+
 fn parent_context(headers: &HeaderMap) -> Context {
     let base = Context::new();
     let Some(value) = traceparent(headers) else {
         return base;
     };
-    let carrier = HashMap::from([("traceparent".to_owned(), value.to_owned())]);
-    TraceContextPropagator::new().extract_with_context(&base, &carrier)
+    TraceContextPropagator::new().extract_with_context(&base, &TraceParent(value))
 }
 
 fn traceparent(headers: &HeaderMap) -> Option<&str> {
-    let mut values = headers.get_all("traceparent").iter();
+    let mut values = headers.get_all(TRACEPARENT).iter();
     let value = values.next()?.to_str().ok()?.trim();
     if values.next().is_some() {
         return None;
@@ -151,10 +166,14 @@ fn traceparent(headers: &HeaderMap) -> Option<&str> {
             return None;
         }
     }
-    if value.starts_with("00-") && parts.next().is_some() {
+    let Some(extension) = parts.next() else {
+        return Some(value);
+    };
+    if value.starts_with("00-") {
         return None;
     }
-    Some(value)
+    let prefix_with_separator = value.len() - extension.len();
+    value.get(..prefix_with_separator)
 }
 
 #[cfg(feature = "otlp")]
@@ -188,14 +207,24 @@ impl HttpResponseTelemetry {
         outcome: ResponseOutcome,
         elapsed: Duration,
     ) {
-        let mut attributes = vec![
-            KeyValue::new("http.request.method", method),
-            KeyValue::new("http.response.status_code", i64::from(status.as_u16())),
-            KeyValue::new("outcome", outcome.as_str()),
-        ];
-        if let Some(route) = route {
-            attributes.push(KeyValue::new("http.route", route.to_owned()));
+        let method = KeyValue::new("http.request.method", method);
+        let code = KeyValue::new("http.response.status_code", i64::from(status.as_u16()));
+        let outcome = KeyValue::new("outcome", outcome.as_str());
+        match route {
+            Some(route) => {
+                let route = KeyValue::new("http.route", route.to_owned());
+                self.record(status, elapsed, [method, code, outcome, route]);
+            }
+            None => self.record(status, elapsed, [method, code, outcome]),
         }
+    }
+
+    fn record<const N: usize>(
+        &self,
+        status: StatusCode,
+        elapsed: Duration,
+        attributes: [KeyValue; N],
+    ) {
         self.duration.record(elapsed.as_secs_f64(), &attributes);
         if status.is_client_error() || status.is_server_error() {
             self.failures.add(1, &attributes);

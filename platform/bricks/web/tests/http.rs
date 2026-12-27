@@ -2,6 +2,8 @@ use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::{
     Router,
+    body::Bytes,
+    extract::{DefaultBodyLimit, rejection::BytesRejection},
     routing::{get, post},
 };
 use futures_util::FutureExt;
@@ -77,6 +79,63 @@ fn problem(response: &str, status: u16, code: &str) {
     let body: Value = serde_json::from_str(body).unwrap();
     assert_eq!(body["status"], status);
     assert_eq!(body["code"], code);
+}
+
+#[tokio::test]
+async fn native_bytes_and_json_share_the_configured_body_limit() {
+    async fn echo(body: Result<Bytes, BytesRejection>) -> Result<Bytes, Problem> {
+        Ok(body?)
+    }
+
+    let app = Router::new().route("/bytes", post(echo)).route(
+        "/json",
+        post(|JsonObject(value): JsonObject<Value>| async move { JsonResponse(value) })
+            .layer(DefaultBodyLimit::max(3)),
+    );
+    let mut limits = limits();
+    limits.max_body_bytes = 2;
+    run(app, limits, async |addr, stop| {
+        for path in ["/bytes", "/json"] {
+            let headers = format!("POST {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\n");
+            let exact = send(addr, &format!("{headers}Content-Length: 2\r\n\r\n{{}}")).await;
+            assert!(reply(exact, 200).await.ends_with("\r\n\r\n{}"));
+            for upload in [
+                "Content-Length: 3\r\n\r\n{} ",
+                "Transfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n1\r\n \r\n0\r\n\r\n",
+            ] {
+                let socket = send(addr, &format!("{headers}{upload}")).await;
+                problem(&reply(socket, 413).await, 413, "too_large");
+            }
+        }
+        stop.send(Instant::now()).unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn json_read_failure_is_a_bad_request_without_transport_details() {
+    use axum::{Extension, body::Body, http::Request};
+    use tower::ServiceExt;
+
+    let app = Router::new()
+        .route("/", post(|_: JsonObject<Value>| async {}))
+        .layer(Extension(web::BodyLimit(64)));
+    let body = Body::from_stream(futures_util::stream::once(async {
+        Err::<Bytes, _>(std::io::Error::other("private transport detail"))
+    }));
+    let request = Request::post("/")
+        .header("content-type", "application/json")
+        .body(body)
+        .unwrap();
+    let response = app.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), 400);
+    let bytes = axum::body::to_bytes(response.into_body(), 1024)
+        .await
+        .unwrap();
+    let problem: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(problem["code"], "invalid_request");
+    assert!(!problem.to_string().contains("private"));
 }
 
 #[tokio::test]

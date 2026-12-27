@@ -13,7 +13,6 @@ tls = ["dep:tokio-rustls"]
 [dependencies]
 axum.workspace = true
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
-http-body-util = "0.1"
 hyper = { version = "1.13", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 serde.workspace = true

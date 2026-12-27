@@ -1,19 +1,13 @@
 use std::{
     io,
+    mem::DropGuard,
     pin::{Pin, pin},
     task::{Context, Poll},
     time::Duration,
 };
 
-use axum::{
-    Router,
-    body::{Body, Bytes},
-};
-use hyper::{
-    body::{Body as HttpBody, Frame, SizeHint},
-    server::conn::http1::Builder,
-    service::service_fn,
-};
+use axum::Router;
+use hyper::{server::conn::http1::Builder, service::service_fn};
 use hyper_util::rt::TokioIo;
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
@@ -47,10 +41,11 @@ pub(super) async fn serve(
         let response = app.clone().oneshot(request).await?;
         let deadline = Instant::now() + timeouts.write_timeout;
         phase_tx.send_replace(Phase::Writing(deadline));
-        Ok::<_, std::convert::Infallible>(response.map(|body| WritingBody {
-            body,
-            phase: phase_tx.clone(),
-            deadline,
+        Ok::<_, std::convert::Infallible>(response.map(|body| {
+            let phase = phase_tx.clone();
+            Pin::new(DropGuard::new(body, move |_| {
+                phase.send_replace(Phase::Flushing(deadline));
+            }))
         }))
     });
     let connection = Builder::new()
@@ -79,38 +74,6 @@ enum Phase {
     Writing(Instant),
     Flushing(Instant),
     Idle(Instant),
-}
-
-struct WritingBody {
-    body: Body,
-    phase: watch::Sender<Phase>,
-    deadline: Instant,
-}
-
-impl Drop for WritingBody {
-    fn drop(&mut self) {
-        self.phase.send_replace(Phase::Flushing(self.deadline));
-    }
-}
-
-impl HttpBody for WritingBody {
-    type Data = Bytes;
-    type Error = axum::Error;
-
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
-        Pin::new(&mut self.body).poll_frame(cx)
-    }
-
-    fn is_end_stream(&self) -> bool {
-        self.body.is_end_stream()
-    }
-
-    fn size_hint(&self) -> SizeHint {
-        self.body.size_hint()
-    }
 }
 
 struct PhaseTrackingStream<'a, T> {

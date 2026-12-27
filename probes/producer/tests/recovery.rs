@@ -253,6 +253,34 @@ async fn lose_ack(key: i64, disconnect: bool) -> Result<(), Error> {
     Ok(())
 }
 
+async fn wait_for_open_transaction(observer: &PgPool, pid: i32) -> Result<(), Error> {
+    wait_for(
+        observer,
+        "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE pid::bigint=$1
+        AND state='idle in transaction' AND query LIKE 'BEGIN%')",
+        i64::from(pid),
+    )
+    .await
+}
+
+async fn assert_clean_checkout(
+    observer: &PgPool,
+    pool: &PgPool,
+    expected_pid: i32,
+) -> Result<(), Error> {
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(pool)
+        .await?;
+    assert_eq!(pid, expected_pid);
+    wait_for(
+        observer,
+        "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE pid::bigint=$1
+        AND state='idle' AND xact_start IS NULL)",
+        i64::from(pid),
+    )
+    .await
+}
+
 #[tokio::test]
 async fn dropping_sqlx_begin_does_not_leak_a_transaction() -> Result<(), Error> {
     let db = connect().await?;
@@ -261,21 +289,11 @@ async fn dropping_sqlx_begin_does_not_leak_a_transaction() -> Result<(), Error> 
     gate.paused.await?;
     let pool = gate.pool.clone();
     let begin = tokio::spawn(async move { pool.begin().await });
-    wait_for(
-        &db,
-        "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE pid::bigint=$1
-        AND state='idle in transaction' AND query LIKE 'BEGIN%')",
-        i64::from(gate.pid),
-    )
-    .await?;
+    wait_for_open_transaction(&db, gate.pid).await?;
     begin.abort();
     assert!(begin.await.unwrap_err().is_cancelled());
     gate.resume.send(()).unwrap();
-    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-        .fetch_one(&gate.pool)
-        .await?;
-    assert_eq!(pid, gate.pid);
-    wait_for(&db,"SELECT EXISTS(SELECT FROM pg_stat_activity WHERE pid::bigint=$1 AND state='idle' AND xact_start IS NULL)",i64::from(pid)).await?;
+    assert_clean_checkout(&db, &gate.pool, gate.pid).await?;
     gate.pool.close().await;
     gate.task.await??;
     db.close().await;
@@ -291,21 +309,11 @@ async fn cancelled_wait_during_begin_returns_clean_connection() -> Result<(), Er
     gate.paused.await?;
     let reply = commands.submit(104, Action::Confirm)?;
 
-    wait_for(
-        &db,
-        "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE pid::bigint=$1
-        AND state='idle in transaction' AND query LIKE 'BEGIN%')",
-        i64::from(gate.pid),
-    )
-    .await?;
+    wait_for_open_transaction(&db, gate.pid).await?;
     drop(reply);
     gate.resume.send(()).unwrap();
     commands.drain().await?;
-    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-        .fetch_one(&gate.pool)
-        .await?;
-    assert_eq!(pid, gate.pid);
-    wait_for(&db,"SELECT EXISTS(SELECT FROM pg_stat_activity WHERE pid::bigint=$1 AND state='idle' AND xact_start IS NULL)",i64::from(pid)).await?;
+    assert_clean_checkout(&db, &gate.pool, gate.pid).await?;
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM commands WHERE request_key=104")
             .fetch_one(&db)

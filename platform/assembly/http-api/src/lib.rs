@@ -189,6 +189,7 @@ fn run_server<P>(
     let (listen, limits) = server_settings(server, &shutdown);
     let runtime = Runtime::new().map_err(|_| StartupFailure::RuntimeInitFailed)?;
     let telemetry = configure_telemetry(service, otlp, runtime.handle())?;
+    let mut shutdown_deadline = None;
     let run = runtime.block_on(async {
         let server_app = Server::new(router(product), transport, limits, |app| {
             telemetry.observe(app, web::was_admission_rejected)
@@ -205,7 +206,6 @@ fn run_server<P>(
             .local_addr()
             .map_err(|_| StartupFailure::AddressFailed)?;
         telemetry::started(service, address.port());
-        let mut shutdown_deadline = None;
         let shutdown_signal_at = async {
             tokio::select! {
                 _ = term.recv() => {}
@@ -215,20 +215,14 @@ fn run_server<P>(
             shutdown_deadline = Some(received_at + shutdown.total_budget());
             received_at
         };
-        let server_result = server_app.serve(listener, shutdown_signal_at).await;
-        Ok((server_result, shutdown_deadline))
+        Ok(server_app.serve(listener, shutdown_signal_at).await)
     });
-    let cleanup_started = Instant::now();
-    let (outcome, shutdown_deadline) = match run {
-        Ok((result, deadline)) => (Outcome::Stopped(result), deadline),
-        Err(error) => (Outcome::StartupFailed(error), None),
-    };
-    let deadlines = cleanup_deadlines(cleanup_started, shutdown.cleanup, shutdown_deadline);
+    let deadlines = cleanup_deadlines(Instant::now(), shutdown.cleanup, shutdown_deadline);
     #[cfg(feature = "otlp")]
     runtime.block_on(telemetry.shutdown(deadlines.runtime));
     runtime.shutdown_timeout(deadlines.runtime.saturating_duration_since(Instant::now()));
     Ok(RuntimeExit {
-        outcome,
+        outcome: run.map_or_else(Outcome::StartupFailed, Outcome::Stopped),
         diagnostics_deadline: deadlines.diagnostics,
     })
 }

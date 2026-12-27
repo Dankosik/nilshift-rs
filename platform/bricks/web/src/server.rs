@@ -145,16 +145,7 @@ impl Server {
         listener: TcpListener,
         shutdown_signal_at: impl Future<Output = Instant>,
     ) -> Result<(), ServerError> {
-        let Self {
-            app,
-            transport,
-            max_connections,
-            timeouts,
-            withdraw,
-            drain,
-            request_slots,
-        } = self;
-        match &transport {
+        match &self.transport {
             Transport::Loopback => {
                 let address = listener
                     .local_addr()
@@ -172,8 +163,8 @@ impl Server {
         let listener_error = {
             let mut withdrawal = pin!(async {
                 let received_at = shutdown_signal_at.await;
-                request_slots.close();
-                let deadline = received_at + withdraw;
+                self.request_slots.close();
+                let deadline = received_at + self.withdraw;
                 withdrawal_deadline = Some(deadline);
                 sleep_until(deadline).await;
             });
@@ -182,15 +173,15 @@ impl Server {
                     biased;
                     _ = &mut withdrawal => break None,
                     _ = connections.join_next(), if !connections.is_empty() => continue,
-                    result = listener.accept(), if connections.len() < max_connections => result,
+                    result = listener.accept(), if connections.len() < self.max_connections => result,
                 };
                 match accepted {
                     Ok((socket, _)) => {
                         connections.spawn(connection(
                             socket,
-                            app.clone(),
-                            transport.clone(),
-                            timeouts,
+                            self.app.clone(),
+                            self.transport.clone(),
+                            self.timeouts,
                             drain_rx.clone(),
                         ));
                     }
@@ -205,13 +196,13 @@ impl Server {
                         continue;
                     }
                     Err(error) => {
-                        request_slots.close();
+                        self.request_slots.close();
                         break Some(error.kind());
                     }
                 }
             }
         };
-        let drain_deadline = withdrawal_deadline.unwrap_or_else(Instant::now) + drain;
+        let drain_deadline = withdrawal_deadline.unwrap_or_else(Instant::now) + self.drain;
         drop(listener);
         drop(drain_tx);
         match (

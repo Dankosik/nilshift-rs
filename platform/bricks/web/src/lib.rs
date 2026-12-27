@@ -1,13 +1,10 @@
-use std::error::Error;
-
 use axum::{
     Router,
-    body::{Body, to_bytes},
-    extract::{FromRequest, Request},
+    body::{Body, Bytes},
+    extract::{DefaultBodyLimit, FromRequest, Request, rejection::BytesRejection},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use http_body_util::LengthLimitError;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::json;
 
@@ -51,6 +48,15 @@ pub fn with_fallbacks(router: Router) -> Router {
         .method_not_allowed_fallback(|| async { Problem::MethodNotAllowed })
 }
 
+impl From<BytesRejection> for Problem {
+    fn from(error: BytesRejection) -> Self {
+        match error.status() {
+            StatusCode::PAYLOAD_TOO_LARGE => Self::TooLarge,
+            _ => Self::InvalidRequest,
+        }
+    }
+}
+
 impl IntoResponse for Problem {
     fn into_response(self) -> Response {
         let (status, code) = match self {
@@ -92,16 +98,10 @@ impl<T: Serialize> IntoResponse for JsonResponse<T> {
 impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for JsonObject<T> {
     type Rejection = Problem;
 
-    async fn from_request(request: Request, _: &S) -> Result<Self, Problem> {
+    async fn from_request(mut request: Request, state: &S) -> Result<Self, Problem> {
         let limit_bytes = validate_json_headers_and_get_body_limit(&request)?;
-        let body = request.into_body();
-        let bytes = to_bytes(body, limit_bytes).await.map_err(|error| {
-            if error.source().is_some_and(|e| e.is::<LengthLimitError>()) {
-                Problem::TooLarge
-            } else {
-                Problem::InvalidRequest
-            }
-        })?;
+        DefaultBodyLimit::max(limit_bytes).apply(&mut request);
+        let bytes = Bytes::from_request(request, state).await?;
         if !bytes.trim_ascii_start().starts_with(b"{") {
             return Err(Problem::InvalidRequest);
         }

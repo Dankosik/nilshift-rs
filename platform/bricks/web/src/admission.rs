@@ -12,7 +12,7 @@ use std::{
 
 use axum::{
     body::{Body, Bytes},
-    extract::{Request, State},
+    extract::{DefaultBodyLimit, Request, State},
     http::{HeaderValue, Method, header},
     middleware::Next,
     response::{IntoResponse, Response},
@@ -88,6 +88,7 @@ async fn run_request(
             })
         });
     }
+    DefaultBodyLimit::max(limits.max_body_bytes).apply(&mut request);
     request
         .extensions_mut()
         .insert(BodyLimit(limits.max_body_bytes));

@@ -4,7 +4,7 @@ The HTTP assembly supplies limits, a transport and a ready Axum router to `Serve
 
 When using `web` directly, enable Axum's `matched-path` feature if your observer reads `MatchedPath`. For TLS, enable `web/tls` and choose the Rustls provider when building your `ServerConfig`. Leave ALPN empty or advertise only `http/1.1`. The standard assembly gets these choices from `telemetry` and `tls`.
 
-The web brick installs the JSON limit, fallbacks and one admission gate. The observer wraps that gate and calls `web::was_admission_rejected` to distinguish a capacity or withdrawal refusal from a handler's own 503 or a request timeout. Product handlers own DTOs, domain rules and error codes. Use `Problem::Custom` for the shared problem format or return an ordinary Axum response.
+The web brick installs the request body limit, fallbacks and one admission gate. The observer wraps that gate and calls `web::was_admission_rejected` to distinguish a capacity or withdrawal refusal from a handler's own 503 or a request timeout. Product handlers own DTOs, domain rules and error codes. Use `Problem::Custom` for the shared problem format or return an ordinary Axum response.
 
 `Server::new` calls `with_fallbacks` to replace the supplied router's top-level fallback for unknown paths. For unsupported methods, it replaces the default fallback on each `MethodRouter` already registered with that router and preserves explicit method fallbacks.
 
@@ -12,13 +12,19 @@ For middleware that handles an otherwise unsupported method, install the method 
 
 A custom observer runs outside the admission timer. Bound its own asynchronous work and avoid waiting for a diagnostics sink on the request path. The standard observer submits events without waiting for a writer.
 
+## Request body limits
+
+The runner sets Axum's `DefaultBodyLimit` to `max_body_bytes` for extractors such as `Bytes` and `String`. A route can override this default. A handler that reads raw `Body` frames must enforce the supplied `web::BodyLimit` itself.
+
+Axum's `Bytes` extractor returns its native rejection by default. To use the shared problem format, accept `Result<Bytes, BytesRejection>` and use `?` in a handler returning `Result<_, web::Problem>`. Oversized bodies produce 413 and other read errors produce 400.
+
 ## JSON requests and responses
 
 `web::JsonObject<T>` requires one JSON object within the byte limit, even for `JsonObject<Value>`. Serde can decode a positional array into a named struct. Checking for an opening brace before deserialization keeps arrays outside the request contract. Return `web::JsonResponse<T>` for values representable in JSON. Serialization errors, including map keys that cannot be encoded as strings, return a 500 `internal` problem. Both responses use `Cache-Control: no-store`.
 
 Send exactly one `Content-Type` of `application/json` with an optional UTF-8 charset and omit `Content-Encoding`. The extractor accepts the registered names `UTF-8` and `csUTF8`, including quoted values. Empty parameter slots are ignored. Duplicate charset declarations and unsupported headers return 415 before the body is read.
 
-The standard runner supplies `web::BodyLimit`. If you call the router directly, for example in a test with `oneshot`, install the limit in bytes yourself.
+`JsonObject` uses the runner's `web::BodyLimit` even if a route changes Axum's default. If you call the router directly, for example in a test with `oneshot`, install the JSON limit in bytes yourself.
 
 ```rust
 router.layer(axum::Extension(web::BodyLimit(max_body_bytes)))

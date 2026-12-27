@@ -229,6 +229,7 @@ class ProcessTests(unittest.TestCase):
         for private in (b"sensitive-", b"127.0.0.1", PARENT.encode()):
             self.assertNotIn(private, logs)
         events = list(map(json.loads, logs.splitlines()))
+        self.assertEqual(sum(event["fields"].get("event") == "stopped" for event in events), 1)
         self.assertEqual(events[-1]["fields"]["event"], "stopped")
         self.assertEqual(events[-1]["fields"]["outcome"], outcome)
         if outcome != "accept_failed":

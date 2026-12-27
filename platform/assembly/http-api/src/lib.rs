@@ -99,18 +99,21 @@ enum Outcome {
 impl Outcome {
     fn report(self, service: &'static str) -> ExitCode {
         match self {
-            Self::Stopped(Ok(())) => {
-                telemetry::stopped(service, StopOutcome::Drained);
-                ExitCode::SUCCESS
-            }
-            Self::Stopped(Err(error)) => {
-                let outcome = match error {
-                    ServerError::DrainTimeout => StopOutcome::DrainTimeout,
-                    ServerError::Listener(kind) => StopOutcome::ListenerFailed(kind),
-                    ServerError::NonLoopback => StopOutcome::InvalidServer,
+            Self::Stopped(result) => {
+                let (outcome, exit) = match result {
+                    Ok(()) => (StopOutcome::Drained, ExitCode::SUCCESS),
+                    Err(ServerError::DrainTimeout) => {
+                        (StopOutcome::DrainTimeout, ExitCode::FAILURE)
+                    }
+                    Err(ServerError::Listener(kind)) => {
+                        (StopOutcome::ListenerFailed(kind), ExitCode::FAILURE)
+                    }
+                    Err(ServerError::NonLoopback) => {
+                        (StopOutcome::InvalidServer, ExitCode::FAILURE)
+                    }
                 };
                 telemetry::stopped(service, outcome);
-                ExitCode::FAILURE
+                exit
             }
             Self::StartupFailed(error) => {
                 let (class, field) = error.diagnostic();

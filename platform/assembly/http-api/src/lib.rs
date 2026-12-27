@@ -32,31 +32,52 @@ pub fn run_with_product<P: DeserializeOwned>(
     process(service, config::load_with_product, router)
 }
 
-struct StartupFailure {
-    class: &'static str,
-    field: &'static str,
+enum StartupFailure {
+    Config(config::Error),
+    InvalidArguments,
+    InitFailed(&'static str),
+    #[cfg(not(all(feature = "tls", feature = "otlp")))]
+    UnsupportedFeature(&'static str),
+    BindFailed,
+    AddressFailed,
+    #[cfg(feature = "tls")]
+    InvalidIdentity,
+    #[cfg(feature = "otlp")]
+    InvalidTrust,
 }
 
 impl StartupFailure {
-    fn init_failed(field: &'static str) -> Self {
-        Self {
-            class: "init_failed",
-            field,
+    #[cfg(feature = "otlp")]
+    fn from_otlp(error: telemetry::ExportError) -> Self {
+        use telemetry::ExportError;
+
+        match error {
+            ExportError::Endpoint => config::Error::invalid(config::Otlp::ENDPOINT_FIELD).into(),
+            ExportError::Trust => Self::InvalidTrust,
+            ExportError::Initialization => Self::InitFailed(config::Otlp::SECTION_FIELD),
         }
     }
 
-    #[cfg(not(all(feature = "tls", feature = "otlp")))]
-    fn unsupported_feature(field: &'static str) -> Self {
-        Self {
-            class: "unsupported_feature",
-            field,
+    fn diagnostic(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Config(config::Error { class, field }) => (class, field),
+            Self::InvalidArguments => ("invalid_arguments", CONFIG_FLAG),
+            Self::InitFailed(field) => ("init_failed", field),
+            #[cfg(not(all(feature = "tls", feature = "otlp")))]
+            Self::UnsupportedFeature(field) => ("unsupported_feature", field),
+            Self::BindFailed => ("bind_failed", config::Server::LISTEN_FIELD),
+            Self::AddressFailed => ("address_failed", config::Server::LISTEN_FIELD),
+            #[cfg(feature = "tls")]
+            Self::InvalidIdentity => ("invalid_identity", config::Transport::SECTION_FIELD),
+            #[cfg(feature = "otlp")]
+            Self::InvalidTrust => ("invalid_trust", config::Otlp::CA_FILE_FIELD),
         }
     }
 }
 
 impl From<config::Error> for StartupFailure {
-    fn from(config::Error { class, field }: config::Error) -> Self {
-        Self { class, field }
+    fn from(error: config::Error) -> Self {
+        Self::Config(error)
     }
 }
 
@@ -91,7 +112,8 @@ impl Outcome {
                 telemetry::stopped(service, outcome);
                 ExitCode::FAILURE
             }
-            Self::StartupFailed(StartupFailure { class, field }) => {
+            Self::StartupFailed(error) => {
+                let (class, field) = error.diagnostic();
                 telemetry::startup_failed(service, class, Some(field));
                 ExitCode::FAILURE
             }
@@ -131,10 +153,7 @@ fn run_server<P>(
     load: fn(&Path) -> Result<config::Config<P>, config::Error>,
     router: impl FnOnce(P) -> Router,
 ) -> Result<RuntimeExit, StartupFailure> {
-    let path = config_path(env::args_os().skip(1)).ok_or(StartupFailure {
-        class: "invalid_arguments",
-        field: CONFIG_FLAG,
-    })?;
+    let path = config_path(env::args_os().skip(1)).ok_or(StartupFailure::InvalidArguments)?;
     let config::Config {
         server,
         transport: profile,
@@ -144,29 +163,25 @@ fn run_server<P>(
     } = load(&path)?;
     let transport = configure_transport(profile)?;
     let (listen, limits) = server_settings(server, &shutdown);
-    let runtime = Runtime::new().map_err(|_| StartupFailure::init_failed("runtime"))?;
+    let runtime = Runtime::new().map_err(|_| StartupFailure::InitFailed("runtime"))?;
     let telemetry = configure_telemetry(service, otlp, runtime.handle())?;
-    let mut shutdown_deadline = None;
-    let outcome = runtime.block_on(async {
+    let run = runtime.block_on(async {
         let server_app = Server::new(router(product), transport, limits, |app| {
             telemetry.observe(app, web::was_admission_rejected)
         })
         .map_err(|_| config::Error::invalid(config::Server::SECTION_FIELD))?;
         let mut term =
-            signal(SignalKind::terminate()).map_err(|_| StartupFailure::init_failed("SIGTERM"))?;
+            signal(SignalKind::terminate()).map_err(|_| StartupFailure::InitFailed("SIGTERM"))?;
         let mut interrupt =
-            signal(SignalKind::interrupt()).map_err(|_| StartupFailure::init_failed("SIGINT"))?;
+            signal(SignalKind::interrupt()).map_err(|_| StartupFailure::InitFailed("SIGINT"))?;
         let listener = TcpListener::bind(listen)
             .await
-            .map_err(|_| StartupFailure {
-                class: "bind_failed",
-                field: config::Server::LISTEN_FIELD,
-            })?;
-        let address = listener.local_addr().map_err(|_| StartupFailure {
-            class: "address_failed",
-            field: config::Server::LISTEN_FIELD,
-        })?;
+            .map_err(|_| StartupFailure::BindFailed)?;
+        let address = listener
+            .local_addr()
+            .map_err(|_| StartupFailure::AddressFailed)?;
         telemetry::started(service, address.port());
+        let mut shutdown_deadline = None;
         let shutdown_signal_at = async {
             tokio::select! {
                 _ = term.recv() => {}
@@ -176,16 +191,20 @@ fn run_server<P>(
             shutdown_deadline = Some(received_at + shutdown.total_budget());
             received_at
         };
-        Ok(Outcome::Stopped(
-            server_app.serve(listener, shutdown_signal_at).await,
-        ))
+        let server_result = server_app.serve(listener, shutdown_signal_at).await;
+        Ok((server_result, shutdown_deadline))
     });
-    let deadlines = cleanup_deadlines(Instant::now(), shutdown.cleanup, shutdown_deadline);
+    let cleanup_started = Instant::now();
+    let (outcome, shutdown_deadline) = match run {
+        Ok((result, deadline)) => (Outcome::Stopped(result), deadline),
+        Err(error) => (Outcome::StartupFailed(error), None),
+    };
+    let deadlines = cleanup_deadlines(cleanup_started, shutdown.cleanup, shutdown_deadline);
     #[cfg(feature = "otlp")]
     runtime.block_on(telemetry.shutdown(deadlines.runtime));
     runtime.shutdown_timeout(deadlines.runtime.saturating_duration_since(Instant::now()));
     Ok(RuntimeExit {
-        outcome: outcome.unwrap_or_else(Outcome::StartupFailed),
+        outcome,
         diagnostics_deadline: deadlines.diagnostics,
     })
 }
@@ -238,12 +257,11 @@ fn configure_telemetry(
     match profile {
         None => Ok(telemetry::Telemetry::local(service)),
         #[cfg(not(feature = "otlp"))]
-        Some(_) => Err(StartupFailure::unsupported_feature(
+        Some(_) => Err(StartupFailure::UnsupportedFeature(
             config::Otlp::SECTION_FIELD,
         )),
         #[cfg(feature = "otlp")]
         Some(otlp) => {
-            use telemetry::ExportError;
             const MAX_CA_PEM_BYTES: usize = 64 * 1024;
             let ca = config::read_regular_file(
                 &otlp.ca_file,
@@ -251,18 +269,7 @@ fn configure_telemetry(
                 config::Otlp::CA_FILE_FIELD,
             )?;
             telemetry::Telemetry::otlp(service, &otlp.endpoint, &ca, otlp.export_timeout, _handle)
-                .map_err(|error| match error {
-                    ExportError::Endpoint => {
-                        config::Error::invalid(config::Otlp::ENDPOINT_FIELD).into()
-                    }
-                    ExportError::Trust => StartupFailure {
-                        class: "invalid_trust",
-                        field: config::Otlp::CA_FILE_FIELD,
-                    },
-                    ExportError::Initialization => {
-                        StartupFailure::init_failed(config::Otlp::SECTION_FIELD)
-                    }
-                })
+                .map_err(StartupFailure::from_otlp)
         }
     }
 }
@@ -271,7 +278,7 @@ fn configure_transport(profile: config::Transport) -> Result<Transport, StartupF
     match profile {
         config::Transport::Loopback {} => Ok(Transport::Loopback),
         #[cfg(not(feature = "tls"))]
-        config::Transport::Tls { .. } => Err(StartupFailure::unsupported_feature(
+        config::Transport::Tls { .. } => Err(StartupFailure::UnsupportedFeature(
             config::Transport::MODE_FIELD,
         )),
         #[cfg(feature = "tls")]
@@ -291,10 +298,8 @@ fn configure_transport(profile: config::Transport) -> Result<Transport, StartupF
                 MAX_IDENTITY_PEM_BYTES,
                 config::Transport::PRIVATE_KEY_FILE_FIELD,
             )?;
-            let config = tls::server_config(&chain, &key).map_err(|_| StartupFailure {
-                class: "invalid_identity",
-                field: config::Transport::SECTION_FIELD,
-            })?;
+            let config =
+                tls::server_config(&chain, &key).map_err(|_| StartupFailure::InvalidIdentity)?;
             Ok(Transport::Tls {
                 config: config.into(),
                 handshake_timeout,

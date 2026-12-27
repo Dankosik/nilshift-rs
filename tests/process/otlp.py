@@ -361,15 +361,19 @@ export_timeout_ms = {timeout}
             for _ in range(64):
                 self.assertEqual(request(port)[0], 200)
             self.assertEqual(self.server.arrivals.get(timeout=4), "/v1/traces")
-            first_batch, _ = self.signals()
-            self.assertTrue(1 <= len(first_batch) <= 64)
             for _ in range(320):
                 self.assertEqual(request(port)[0], 200)
             self.healthy(port)
             self.assertEqual(len(self.server.received), 1)
             self.server.release.set()
         spans, metrics = self.signals()
-        self.assertEqual(len(spans), len(first_batch) + 256)
+        batch_sizes = [
+            sum(len(scope["spans"]) for scope in payload["resourceSpans"][0]["scopeSpans"])
+            for path, _, payload in self.server.received if path == "/v1/traces"
+        ]
+        self.assertGreater(batch_sizes[0], 0)
+        self.assertEqual(max(batch_sizes), 64)
+        self.assertEqual(len(spans), batch_sizes[0] + 256)
         self.assertEqual(len({span["spanId"] for span in spans}), len(spans))
         points = metrics["http.server.request.duration"]["histogram"]["dataPoints"]
         self.assertEqual(sum(int(p["count"]) for p in points), 386)

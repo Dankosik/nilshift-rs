@@ -117,21 +117,19 @@ impl Outcome {
     fn report(self, service: &'static str) -> ExitCode {
         match self {
             Self::Stopped(result) => {
-                let (outcome, exit) = match result {
-                    Ok(()) => (StopOutcome::Drained, ExitCode::SUCCESS),
-                    Err(ServerError::DrainTimeout) => {
-                        (StopOutcome::DrainTimeout, ExitCode::FAILURE)
+                let exit = if result.is_ok() {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                };
+                let outcome = match result {
+                    Ok(()) => StopOutcome::Drained,
+                    Err(ServerError::DrainTimeout) => StopOutcome::DrainTimeout,
+                    Err(ServerError::DrainTimeoutAfterListenerFailure(kind)) => {
+                        StopOutcome::DrainTimeoutAfterListenerFailure(kind)
                     }
-                    Err(ServerError::DrainTimeoutAfterListenerFailure(kind)) => (
-                        StopOutcome::DrainTimeoutAfterListenerFailure(kind),
-                        ExitCode::FAILURE,
-                    ),
-                    Err(ServerError::Listener(kind)) => {
-                        (StopOutcome::ListenerFailed(kind), ExitCode::FAILURE)
-                    }
-                    Err(ServerError::NonLoopback) => {
-                        (StopOutcome::InvalidServer, ExitCode::FAILURE)
-                    }
+                    Err(ServerError::Listener(kind)) => StopOutcome::ListenerFailed(kind),
+                    Err(ServerError::NonLoopback) => StopOutcome::InvalidServer,
                 };
                 telemetry::stopped(service, outcome);
                 exit
@@ -285,14 +283,15 @@ fn configure_telemetry(
         #[cfg(not(feature = "otlp"))]
         Some(_) => Err(StartupFailure::UnsupportedOtlp),
         #[cfg(feature = "otlp")]
-        Some(otlp) => {
+        Some(config::Otlp {
+            endpoint,
+            ca_file,
+            export_timeout,
+        }) => {
             const MAX_CA_PEM_BYTES: usize = 64 * 1024;
-            let ca = config::read_regular_file(
-                &otlp.ca_file,
-                MAX_CA_PEM_BYTES,
-                config::Otlp::CA_FILE_FIELD,
-            )?;
-            telemetry::Telemetry::otlp(service, &otlp.endpoint, &ca, otlp.export_timeout, _handle)
+            let ca =
+                config::read_regular_file(&ca_file, MAX_CA_PEM_BYTES, config::Otlp::CA_FILE_FIELD)?;
+            telemetry::Telemetry::otlp(service, &endpoint, &ca, export_timeout, _handle)
                 .map_err(StartupFailure::from_otlp)
         }
     }

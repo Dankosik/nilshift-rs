@@ -158,10 +158,10 @@ fn has_supported_json_headers(headers: &HeaderMap) -> bool {
     let Some((name, value)) = parameter.split_once('=') else {
         return false;
     };
-    parameters.next().is_none() && name.eq_ignore_ascii_case("charset") && is_utf8(value)
+    parameters.next().is_none() && name.eq_ignore_ascii_case("charset") && is_utf8_charset(value)
 }
 
-fn is_utf8(value: &str) -> bool {
+fn is_utf8_charset(value: &str) -> bool {
     let quoted = value.strip_circumfix('"', '"');
     let mut bytes = quoted.unwrap_or(value).bytes();
     let decoded = std::iter::from_fn(move || match bytes.next()? {

@@ -65,7 +65,7 @@ pub(super) async fn admit(
             Ok(_permit) => run_request(request, next, limits, upload.as_ref()).await,
         },
     };
-    if upload.is_some_and(|upload| !upload.complete.load(Ordering::Relaxed)) {
+    if upload.is_some_and(|upload| !upload.end_stream_seen.load(Ordering::Relaxed)) {
         response
             .headers_mut()
             .insert(header::CONNECTION, HeaderValue::from_static("close"));
@@ -94,14 +94,14 @@ async fn run_request(
     let mut work = pin!(AssertUnwindSafe(next.run(request)).catch_unwind());
     let processing = poll_fn(|cx| {
         if let Some(upload) = upload {
-            upload.waiting.store(false, Ordering::Relaxed);
+            upload.frame_pending.store(false, Ordering::Relaxed);
         }
         work.as_mut().poll(cx)
     });
     match timeout_at(deadline, processing).await {
         Ok(Err(_)) => Problem::Internal.into_response(),
         Ok(Ok(reply)) if Instant::now() < deadline => reply,
-        Err(_) if upload.is_some_and(|upload| upload.waiting.load(Ordering::Relaxed)) => {
+        Err(_) if upload.is_some_and(|upload| upload.frame_pending.load(Ordering::Relaxed)) => {
             Problem::RequestTimeout.into_response()
         }
         Ok(Ok(_)) | Err(_) => Problem::Unavailable.into_response(),
@@ -116,8 +116,8 @@ fn rejected() -> Response {
 
 #[derive(Default)]
 struct Upload {
-    complete: AtomicBool,
-    waiting: AtomicBool,
+    end_stream_seen: AtomicBool,
+    frame_pending: AtomicBool,
 }
 
 struct TrackedBody {
@@ -127,7 +127,7 @@ struct TrackedBody {
 
 impl Drop for TrackedBody {
     fn drop(&mut self) {
-        self.upload.waiting.store(false, Ordering::Relaxed);
+        self.upload.frame_pending.store(false, Ordering::Relaxed);
     }
 }
 
@@ -141,10 +141,10 @@ impl HttpBody for TrackedBody {
     ) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
         let frame = Pin::new(&mut self.body).poll_frame(cx);
         self.upload
-            .waiting
+            .frame_pending
             .store(frame.is_pending(), Ordering::Relaxed);
         if matches!(frame, Poll::Ready(None)) || self.body.is_end_stream() {
-            self.upload.complete.store(true, Ordering::Relaxed);
+            self.upload.end_stream_seen.store(true, Ordering::Relaxed);
         }
         frame
     }

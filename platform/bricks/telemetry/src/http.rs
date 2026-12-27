@@ -50,7 +50,7 @@ impl Telemetry {
             let method = request.method().clone();
             #[cfg(feature = "otlp")]
             let response_telemetry = response_telemetry.clone();
-            let parent = parent_context(request.headers()).unwrap_or_default();
+            let parent = parent_context(request.headers());
             let span = tracer
                 .span_builder("http.request")
                 .with_kind(SpanKind::Server)
@@ -113,7 +113,16 @@ fn method_label(method: &Method) -> &str {
     }
 }
 
-fn parent_context(headers: &HeaderMap) -> Option<Context> {
+fn parent_context(headers: &HeaderMap) -> Context {
+    let base = Context::new();
+    let Some(value) = traceparent(headers) else {
+        return base;
+    };
+    let carrier = HashMap::from([("traceparent".to_owned(), value.to_owned())]);
+    TraceContextPropagator::new().extract_with_context(&base, &carrier)
+}
+
+fn traceparent(headers: &HeaderMap) -> Option<&str> {
     let mut values = headers.get_all("traceparent").iter();
     let value = values.next()?.to_str().ok()?.trim();
     if values.next().is_some() {
@@ -130,8 +139,7 @@ fn parent_context(headers: &HeaderMap) -> Option<Context> {
     if value.starts_with("00-") && parts.next().is_some() {
         return None;
     }
-    let carrier = HashMap::from([("traceparent".to_owned(), value.to_owned())]);
-    Some(TraceContextPropagator::new().extract_with_context(&Context::new(), &carrier))
+    Some(value)
 }
 
 #[cfg(feature = "otlp")]

@@ -80,13 +80,17 @@ fn main() -> ExitCode {
 }
 ```
 
-The [web brick](../platform/bricks/web/README.md) provides bounded JSON extraction and problem responses. For one operation with a domain refusal, return `Result<Json<Preview>, web::Problem>` and choose `Problem::Custom { status, code }` with a fixed public code. For a different wire format, replace just that route's extractor, enforce the injected `web::BodyLimit` while reading and keep the same runner. The runner owns admission, diagnostics, transport, signals and shutdown. It provides no user authentication or durable effects.
+The [web brick](../platform/bricks/web/README.md) provides bounded JSON extraction and problem responses. The default `serde_json` decoder for `i32` rejects `-0`. If your contract accepts the integer token `-0` and rejects decimal and exponent forms such as `-0.0` and `-0e0`, use a field deserializer that reads an `i128` and narrows it with `i32::try_from`.
+
+For one operation with a domain refusal, return `Result<Json<Preview>, web::Problem>` and choose `Problem::Custom { status, code }` with a fixed public code. For a different wire format, replace just that route's extractor, enforce the injected `web::BodyLimit` while reading and keep the same runner. The runner owns admission, diagnostics, transport, signals and shutdown. It provides no user authentication or durable effects.
 
 ## Run from the product root
 
 Use these local values in `services/preview/config/local.toml`. Pick operating limits from your workload. Allow at least the request and write budgets together for drain.
 
 The configuration, TLS certificate chain, TLS private key and OTLP CA certificate must be regular files. Startup opens each file in nonblocking mode before checking its type, so it can reject a named pipe without waiting for a writer.
+
+The TOML file passed to `--config` may contain up to 65,536 bytes (64 KiB), including whitespace. For larger files, startup reports `class=too_large` and `field=file`.
 
 Startup decodes the TOML document structure first and then each settings table. This lets diagnostics identify the document or a specific section without exposing parser messages or input values.
 

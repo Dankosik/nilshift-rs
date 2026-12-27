@@ -47,7 +47,7 @@ pub struct Server {
     app: Router,
     transport: Transport,
     limits: Limits,
-    slots: Arc<Semaphore>,
+    request_slots: Arc<Semaphore>,
 }
 
 impl Limits {
@@ -103,16 +103,16 @@ impl Server {
         observe: impl FnOnce(Router) -> Router,
     ) -> Result<Self, InvalidLimits> {
         limits.validate(&transport, Instant::now())?;
-        let slots = Arc::new(Semaphore::new(limits.max_in_flight));
+        let request_slots = Arc::new(Semaphore::new(limits.max_in_flight));
         let app = observe(with_fallbacks(app).layer(middleware::from_fn_with_state(
-            (slots.clone(), limits),
+            (request_slots.clone(), limits),
             admit,
         )));
         Ok(Self {
             app,
             transport,
             limits,
-            slots,
+            request_slots,
         })
     }
 
@@ -125,7 +125,7 @@ impl Server {
             app,
             transport,
             limits,
-            slots,
+            request_slots,
         } = self;
         match &transport {
             Transport::Loopback => {
@@ -143,7 +143,7 @@ impl Server {
         let mut connections = JoinSet::new();
         let mut withdraw = pin!(async {
             let received_at = shutdown_signal_at.await;
-            slots.close();
+            request_slots.close();
             let deadline = received_at + limits.withdraw;
             sleep_until(deadline).await;
             deadline
@@ -160,7 +160,7 @@ impl Server {
                         }
                         Err(error) if matches!(error.kind(), io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset | io::ErrorKind::Interrupted) => continue,
                         Err(error) => {
-                            slots.close();
+                            request_slots.close();
                             break (Instant::now(), Err(ServerError::Listener(error.kind())));
                         }
                     }

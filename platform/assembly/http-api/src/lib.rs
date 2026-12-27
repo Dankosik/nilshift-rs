@@ -37,6 +37,23 @@ struct StartupFailure {
     field: &'static str,
 }
 
+impl StartupFailure {
+    fn init_failed(field: &'static str) -> Self {
+        Self {
+            class: "init_failed",
+            field,
+        }
+    }
+
+    #[cfg(not(all(feature = "tls", feature = "otlp")))]
+    fn unsupported_feature(field: &'static str) -> Self {
+        Self {
+            class: "unsupported_feature",
+            field,
+        }
+    }
+}
+
 impl From<config::Error> for StartupFailure {
     fn from(config::Error { class, field }: config::Error) -> Self {
         Self { class, field }
@@ -127,28 +144,18 @@ fn run_server<P>(
     } = load(&path)?;
     let transport = configure_transport(profile)?;
     let (listen, limits) = server_settings(server, &shutdown);
-    let runtime = Runtime::new().map_err(|_| StartupFailure {
-        class: "init_failed",
-        field: "runtime",
-    })?;
+    let runtime = Runtime::new().map_err(|_| StartupFailure::init_failed("runtime"))?;
     let telemetry = configure_telemetry(service, otlp, runtime.handle())?;
     let mut shutdown_deadline = None;
     let outcome = runtime.block_on(async {
         let server_app = Server::new(router(product), transport, limits, |app| {
             telemetry.observe(app, web::was_admission_rejected)
         })
-        .map_err(|_| StartupFailure {
-            class: "invalid_config",
-            field: config::Server::SECTION_FIELD,
-        })?;
-        let mut term = signal(SignalKind::terminate()).map_err(|_| StartupFailure {
-            class: "init_failed",
-            field: "SIGTERM",
-        })?;
-        let mut interrupt = signal(SignalKind::interrupt()).map_err(|_| StartupFailure {
-            class: "init_failed",
-            field: "SIGINT",
-        })?;
+        .map_err(|_| config::Error::invalid(config::Server::SECTION_FIELD))?;
+        let mut term =
+            signal(SignalKind::terminate()).map_err(|_| StartupFailure::init_failed("SIGTERM"))?;
+        let mut interrupt =
+            signal(SignalKind::interrupt()).map_err(|_| StartupFailure::init_failed("SIGINT"))?;
         let listener = TcpListener::bind(listen)
             .await
             .map_err(|_| StartupFailure {
@@ -231,10 +238,9 @@ fn configure_telemetry(
     match profile {
         None => Ok(telemetry::Telemetry::local(service)),
         #[cfg(not(feature = "otlp"))]
-        Some(_) => Err(StartupFailure {
-            class: "unsupported_feature",
-            field: config::Otlp::SECTION_FIELD,
-        }),
+        Some(_) => Err(StartupFailure::unsupported_feature(
+            config::Otlp::SECTION_FIELD,
+        )),
         #[cfg(feature = "otlp")]
         Some(otlp) => {
             use telemetry::ExportError;
@@ -246,18 +252,16 @@ fn configure_telemetry(
             )?;
             telemetry::Telemetry::otlp(service, &otlp.endpoint, &ca, otlp.export_timeout, _handle)
                 .map_err(|error| match error {
-                    ExportError::Endpoint => StartupFailure {
-                        class: "invalid_config",
-                        field: config::Otlp::ENDPOINT_FIELD,
-                    },
+                    ExportError::Endpoint => {
+                        config::Error::invalid(config::Otlp::ENDPOINT_FIELD).into()
+                    }
                     ExportError::Trust => StartupFailure {
                         class: "invalid_trust",
                         field: config::Otlp::CA_FILE_FIELD,
                     },
-                    ExportError::Initialization => StartupFailure {
-                        class: "init_failed",
-                        field: config::Otlp::SECTION_FIELD,
-                    },
+                    ExportError::Initialization => {
+                        StartupFailure::init_failed(config::Otlp::SECTION_FIELD)
+                    }
                 })
         }
     }
@@ -267,10 +271,9 @@ fn configure_transport(profile: config::Transport) -> Result<Transport, StartupF
     match profile {
         config::Transport::Loopback {} => Ok(Transport::Loopback),
         #[cfg(not(feature = "tls"))]
-        config::Transport::Tls { .. } => Err(StartupFailure {
-            class: "unsupported_feature",
-            field: config::Transport::MODE_FIELD,
-        }),
+        config::Transport::Tls { .. } => Err(StartupFailure::unsupported_feature(
+            config::Transport::MODE_FIELD,
+        )),
         #[cfg(feature = "tls")]
         config::Transport::Tls {
             certificate_file,

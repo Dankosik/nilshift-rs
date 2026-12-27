@@ -34,6 +34,13 @@ fn standalone(input: impl AsRef<[u8]>) -> Result<Config<()>, Error> {
     with_file(input, load)
 }
 
+fn assert_invalid_config<P>(result: Result<Config<P>, Error>, field: &str) {
+    let Err(error) = result else {
+        panic!("expected invalid configuration for {field}")
+    };
+    assert_eq!((error.class, error.field), ("invalid_config", field));
+}
+
 #[test]
 fn local_profile_supplies_native_limits_and_budgets() {
     let config = standalone(LOCAL).unwrap();
@@ -97,8 +104,8 @@ fn product_owns_a_required_closed_table_and_its_value_constraints() {
     let read = load_with_product::<Product>;
     let valid = format!("{LOCAL}\n[product]\nfactor = 5");
     assert_eq!(with_file(&valid, read).unwrap().product.factor.get(), 5);
-    assert!(standalone(&valid).is_err());
-    assert!(with_file(LOCAL, read).is_err());
+    assert_invalid_config(standalone(&valid), "product");
+    assert_invalid_config(with_file(LOCAL, read), "product");
     assert!(with_file(format!("product = [5]\n{LOCAL}"), read).is_err());
     for fields in [
         "",
@@ -147,7 +154,14 @@ fn transport_must_match_the_address_and_all_supplied_options() {
         );
     }
     let tls = LOCAL.replace(r#"mode = "loopback""#, TLS);
-    assert!(standalone(tls.replace("127.0.0.1:8082", "0.0.0.0:0")).is_err());
+    assert!(standalone(tls.replace("127.0.0.1:8082", "127.0.0.1:0")).is_ok());
+    let missing_certificate = tls.replace("/run/nilshift/server.pem", "");
+    for input in [LOCAL, &tls, &missing_certificate] {
+        assert_invalid_config(
+            standalone(input.replace("127.0.0.1:8082", "0.0.0.0:0")),
+            "server.listen",
+        );
+    }
 }
 
 #[test]
@@ -157,7 +171,7 @@ fn drain_must_cover_the_full_request_and_write_at_the_millisecond_boundary() {
     let excessive = LOCAL
         .replace("= 250", "= 9223372036854775807")
         .replace("= 2250", "= 9223372036854775807");
-    assert!(standalone(excessive).is_err());
+    assert_invalid_config(standalone(excessive), "shutdown");
 }
 
 #[test]

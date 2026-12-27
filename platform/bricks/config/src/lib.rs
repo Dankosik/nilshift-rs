@@ -13,6 +13,8 @@ use serde::{Deserialize, Deserializer, de::DeserializeOwned};
 
 const CONFIG_BYTES: usize = 64 * 1024;
 const CONFIG_FILE_FIELD: &str = "file";
+const PRODUCT_FIELD: &str = "product";
+const SHUTDOWN_FIELD: &str = "shutdown";
 
 pub struct Config<P> {
     pub server: Server,
@@ -107,7 +109,7 @@ pub struct Error {
 }
 
 impl Error {
-    fn invalid(field: &'static str) -> Self {
+    pub fn invalid(field: &'static str) -> Self {
         Self {
             class: "invalid_config",
             field,
@@ -124,15 +126,16 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 pub fn load(path: &Path) -> Result<Config<()>, Error> {
-    load_config(path, |product| match product {
+    load_config(path, |product_table| match product_table {
         None => Ok(()),
-        Some(_) => Err(Error::invalid("product")),
+        Some(_) => Err(Error::invalid(PRODUCT_FIELD)),
     })
 }
 
 pub fn load_with_product<P: DeserializeOwned>(path: &Path) -> Result<Config<P>, Error> {
-    load_config(path, |product| {
-        decode_section(product.ok_or_else(|| Error::invalid("product"))?, "product")
+    load_config(path, |product_table| {
+        let table = product_table.ok_or_else(|| Error::invalid(PRODUCT_FIELD))?;
+        decode_section(table, PRODUCT_FIELD)
     })
 }
 
@@ -182,7 +185,7 @@ struct Telemetry {
 
 fn load_config<P>(
     path: &Path,
-    product: impl FnOnce(Option<toml::Table>) -> Result<P, Error>,
+    decode_product: impl FnOnce(Option<toml::Table>) -> Result<P, Error>,
 ) -> Result<Config<P>, Error> {
     let bytes = read_regular_file(path, CONFIG_BYTES, CONFIG_FILE_FIELD)?;
     let input = str::from_utf8(&bytes).map_err(|_| Error {
@@ -206,9 +209,9 @@ fn load_config<P>(
     let config = Config {
         server: decode_section(server, Server::SECTION_FIELD)?,
         transport: decode_section(transport, Transport::SECTION_FIELD)?,
-        shutdown: decode_section(shutdown, "shutdown")?,
+        shutdown: decode_section(shutdown, SHUTDOWN_FIELD)?,
         otlp,
-        product: product(product_table)?,
+        product: decode_product(product_table)?,
     };
     config.validate()?;
     Ok(config)
@@ -218,9 +221,6 @@ impl<P> Config<P> {
     fn validate(&self) -> Result<(), Error> {
         let listen = self.server.listen;
         let is_loopback = listen.ip().is_loopback();
-        if !is_loopback && listen.port() == 0 {
-            return Err(Error::invalid(Server::LISTEN_FIELD));
-        }
         match &self.transport {
             Transport::Loopback {} => {
                 if !is_loopback {
@@ -232,6 +232,9 @@ impl<P> Config<P> {
                 private_key_file,
                 ..
             } => {
+                if !is_loopback && listen.port() == 0 {
+                    return Err(Error::invalid(Server::LISTEN_FIELD));
+                }
                 if certificate_file.as_os_str().is_empty() {
                     return Err(Error::invalid(Transport::CERTIFICATE_FILE_FIELD));
                 }
@@ -254,7 +257,7 @@ impl<P> Config<P> {
         }
         let total = shutdown.total_budget();
         if total.as_millis() > u128::from(u64::MAX) || Instant::now().checked_add(total).is_none() {
-            return Err(Error::invalid("shutdown"));
+            return Err(Error::invalid(SHUTDOWN_FIELD));
         }
         Ok(())
     }

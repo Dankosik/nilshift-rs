@@ -36,7 +36,7 @@ pub fn was_admission_rejected(response: &Response) -> bool {
 }
 
 pub(crate) async fn admit(
-    State((slots, limits)): State<(Arc<Semaphore>, Limits)>,
+    State((request_slots, limits)): State<(Arc<Semaphore>, Limits)>,
     request: Request,
     next: Next,
 ) -> Response {
@@ -48,10 +48,12 @@ pub(crate) async fn admit(
         )
             .into_response(),
         LIVE_PATH => ().into_response(),
-        READY_PATH if slots.try_acquire().is_ok() => ().into_response(),
-        READY_PATH => rejected(),
-        _ => match slots.try_acquire() {
+        path => match request_slots.try_acquire() {
             Err(_) => rejected(),
+            Ok(permit) if path == READY_PATH => {
+                drop(permit);
+                ().into_response()
+            }
             Ok(_permit) => run_request(request, next, limits, &body_ended).await,
         },
     };

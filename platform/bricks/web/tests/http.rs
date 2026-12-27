@@ -3,7 +3,7 @@ use std::{net::SocketAddr, sync::Arc, time::Duration};
 use axum::{
     Router,
     body::Bytes,
-    extract::rejection::BytesRejection,
+    extract::{DefaultBodyLimit, rejection::BytesRejection},
     routing::{get, post},
 };
 use futures_util::FutureExt;
@@ -89,7 +89,8 @@ async fn native_bytes_and_json_share_the_configured_body_limit() {
 
     let app = Router::new().route("/bytes", post(echo)).route(
         "/json",
-        post(|JsonObject(value): JsonObject<Value>| async move { JsonResponse(value) }),
+        post(|JsonObject(value): JsonObject<Value>| async move { JsonResponse(value) })
+            .layer(DefaultBodyLimit::max(3)),
     );
     let mut limits = limits();
     limits.max_body_bytes = 2;

@@ -30,21 +30,6 @@ use {
 
 use crate::{TELEMETRY_TARGET, Telemetry};
 
-#[derive(Clone, Copy)]
-enum ResponseOutcome {
-    AdmissionRejected,
-    Responded,
-}
-
-impl ResponseOutcome {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::AdmissionRejected => "admission_rejected",
-            Self::Responded => "responded",
-        }
-    }
-}
-
 impl Telemetry {
     pub fn observe(&self, app: Router, is_admission_rejected: fn(&Response) -> bool) -> Router {
         let service = self.service;
@@ -80,11 +65,7 @@ impl Telemetry {
                 .map(|metrics| (metrics.clone(), route.cloned()));
             async move {
                 let response = next.run(request).await;
-                let outcome = if is_admission_rejected(&response) {
-                    ResponseOutcome::AdmissionRejected
-                } else {
-                    ResponseOutcome::Responded
-                };
+                let admission_rejected = is_admission_rejected(&response);
                 let elapsed = start.elapsed();
                 #[cfg(feature = "otlp")]
                 if let Some((telemetry, route)) = recording {
@@ -92,14 +73,14 @@ impl Telemetry {
                         method,
                         route.as_ref().map(MatchedPath::as_str),
                         response.status(),
-                        outcome,
+                        admission_rejected,
                         elapsed,
                     );
                 }
                 info!(
                     target: TELEMETRY_TARGET,
                     event = "response",
-                    outcome = outcome.as_str(),
+                    outcome = outcome_label(admission_rejected),
                     status = response.status().as_u16(),
                     duration_ms = elapsed.as_secs_f64() * 1000.0,
                 );
@@ -108,6 +89,14 @@ impl Telemetry {
             .instrument(request_span)
             .with_context(Context::new().with_span(span))
         }))
+    }
+}
+
+fn outcome_label(admission_rejected: bool) -> &'static str {
+    if admission_rejected {
+        "admission_rejected"
+    } else {
+        "responded"
     }
 }
 
@@ -201,12 +190,12 @@ impl HttpResponseTelemetry {
         method: &'static str,
         route: Option<&str>,
         status: StatusCode,
-        outcome: ResponseOutcome,
+        admission_rejected: bool,
         elapsed: Duration,
     ) {
         let method = KeyValue::new("http.request.method", method);
         let code = KeyValue::new("http.response.status_code", i64::from(status.as_u16()));
-        let outcome = KeyValue::new("outcome", outcome.as_str());
+        let outcome = KeyValue::new("outcome", outcome_label(admission_rejected));
         match route {
             Some(route) => {
                 let route = KeyValue::new("http.route", route.to_owned());

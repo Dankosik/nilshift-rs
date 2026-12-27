@@ -40,6 +40,8 @@ Run `just verify` for the full sequence used by the [pull request workflow](.git
 | `just test-image` | The database suite with an extra non-root producer write, then standalone images with loopback HTTP, TLS and TLS plus OTLP |
 | `just test-adoption` | A renamed service in an isolated product workspace with its own lockfile, offline tests and a live request |
 
+`just test-process` and `just test-otlp` can run concurrently in the same checkout. They share Cargo's intermediate build cache. Each test run builds its executables in separate temporary target directories so a different feature selection cannot replace a running suite's binary.
+
 `just verify` runs the database suite once through `test-image`. The suite deliberately denies grants, ends a migration session and kills a blocked worker it starts. No existing database, broker, identity provider or external collector is required.
 
 Local verification covers Apple Silicon macOS and Linux ARM64 containers. Hosted runner results are separate. Check the actual workflow run for the revision you intend to use.

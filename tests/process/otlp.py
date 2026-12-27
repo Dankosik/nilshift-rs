@@ -1,4 +1,4 @@
-"""Pass the standalone binary built with --features otlp. Requires TLS 1.3 Python and OpenSSL."""
+"""Build standalone or pass a binary with OTLP enabled. Requires TLS 1.3 Python and OpenSSL."""
 
 import json
 import os
@@ -17,8 +17,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from certificates import issue_ca, issue_identity
+from process_support import build, started_port
 
-BINARY = Path(sys.argv.pop(1)).resolve()
+BINARY = Path(sys.argv.pop(1)).resolve() if len(sys.argv) > 1 else None
 TRACE = "4bf92f3577b34da6a3ce929d0e0e4736"
 PARENT = "00f067aa0ba902b7"
 HEADERS = {
@@ -74,7 +75,8 @@ class Export(unittest.TestCase):
     def setUpClass(cls):
         temp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(temp.cleanup)
-        cls.folder = Path(temp.name)
+        cls.folder = Path(temp.name).resolve()
+        cls.binary = BINARY or build(cls.folder / "otlp", "standalone", "--features", "tls,otlp")
         issue_identity(cls.folder, ca="ca", server="leaf")
         issue_ca(cls.folder, "untrusted")
 
@@ -126,7 +128,7 @@ ca_file = "{self.folder / ca}"
 export_timeout_ms = {timeout}
 """
         config.write_text(settings)
-        return [BINARY, "--config", config]
+        return [self.binary, "--config", config]
 
     @contextmanager
     def service(self, **args):
@@ -141,24 +143,12 @@ export_timeout_ms = {timeout}
             OTEL_BSP_MAX_QUEUE_SIZE="1",
             OTEL_TRACES_SAMPLER="always_off" if args.get("ca", True) else "always_on",
         )
-        with subprocess.Popen(
-            self.command(**args), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        log = self.folder / "stderr"
+        with log.open("wb") as err, subprocess.Popen(
+            self.command(**args), env=env, stdout=subprocess.PIPE, stderr=err, text=True
         ) as process:
-            self.logs = []
-            startup = queue.Queue()
-
-            def read():
-                for line in process.stderr:
-                    self.logs.append(json.loads(line))
-                    if len(self.logs) == 1:
-                        startup.put(self.logs[0]["fields"])
-
-            reader = threading.Thread(target=read)
-            reader.start()
             try:
-                fields = startup.get(timeout=5)
-                self.assertEqual(fields["event"], "started", fields)
-                yield fields["port"]
+                yield started_port(process, log)
                 start = time.monotonic()
                 process.terminate()
                 self.assertEqual(process.wait(timeout=3), 0)
@@ -167,8 +157,8 @@ export_timeout_ms = {timeout}
                 if process.poll() is None:
                     process.kill()
                     process.wait()
-                reader.join()
             self.assertEqual(process.stdout.read(), "")
+        self.logs = list(map(json.loads, log.read_bytes().splitlines()))
         self.assertEqual(self.logs[-1]["fields"]["outcome"], "drained")
         self.assertNotIn("private-", str(self.logs) + str(self.server.received))
 

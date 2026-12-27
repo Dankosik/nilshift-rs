@@ -17,8 +17,7 @@ test-process:
 
 test-otlp:
     cargo test --locked -p telemetry --features otlp --lib
-    cargo build --locked -p standalone --features tls,otlp
-    target=$(cargo metadata --locked --no-deps --format-version 1 | jq -er .target_directory) && python3 -B tests/process/otlp.py "$target/debug/standalone"
+    python3 -B tests/process/otlp.py
 
 test-integration:
     bash dev/postgres.sh

@@ -2,7 +2,6 @@ import http.client as http
 import json
 import os
 import select
-import shutil
 import signal
 import socket
 import ssl
@@ -14,9 +13,9 @@ from contextlib import suppress
 from pathlib import Path
 
 from certificates import issue_identity
+from process_support import WAIT, build, started_port, wait_for_output
 
 HOST = "127.0.0.1"
-WAIT = 5
 WITHDRAW_MS = 400
 WRITE_MS = 250
 CLEANUP_MS = 200
@@ -25,29 +24,6 @@ DOUBLE = "/v1/double"
 JSON = {"Content-Type": "application/json"}
 TRACE = "4bf92f3577b34da6a3ce929d0e0e4736"
 PARENT = "00f067aa0ba902b7"
-
-
-def build(destination: Path, package: str, *flags: str) -> Path:
-    result = subprocess.run(
-        [
-            "cargo",
-            "build",
-            "--locked",
-            "-p",
-            package,
-            "--message-format=json-render-diagnostics",
-            *flags,
-        ],
-        stdout=subprocess.PIPE,
-        check=True,
-    )
-    (binary,) = [
-        event["executable"]
-        for event in map(json.loads, result.stdout.splitlines())
-        if event.get("executable") and event["target"]["name"] == package
-    ]
-    shutil.copy(binary, destination)
-    return destination
 
 
 def settings(
@@ -145,24 +121,13 @@ class ProcessTests(unittest.TestCase):
                 stderr=err.fileno(),
                 launcher=launcher,
             )
-        self.wait_for(self.err, b"\n")
-        event = json.loads(self.err.read_bytes().splitlines()[0])["fields"]
-        self.assertEqual(event["event"], "started")
-        self.port = event["port"]
+        self.port = started_port(self.child, self.err)
 
     @staticmethod
     def reap(child: subprocess.Popen[bytes]) -> None:
         if child.poll() is None:
             child.kill()
             child.wait(timeout=WAIT)
-
-    def wait_for(self, path: Path, marker: bytes) -> None:
-        end = time.monotonic() + WAIT
-        while marker not in path.read_bytes():
-            if self.child.poll() is not None or time.monotonic() >= end:
-                self.fail(f"missing {marker!r} in {path.name}, exit {self.child.returncode}")
-            with suppress(subprocess.TimeoutExpired):
-                self.child.wait(timeout=0.005)
 
     def terminate(self) -> float:
         start = time.monotonic()
@@ -288,7 +253,7 @@ class ProcessTests(unittest.TestCase):
         )
         client = self.connect()
         client.request("POST", "/stuck")
-        self.wait_for(self.out, b"blocked\n")
+        wait_for_output(self.child, self.out, b"blocked\n")
         start = time.monotonic()
         self.exhaust_descriptors()
         self.finish(start, outcome="drain_timeout", markers=b"blocked\n", io_error="TooManyOpenFiles")
@@ -302,7 +267,7 @@ class ProcessTests(unittest.TestCase):
             launcher=("/bin/sh", "-c", 'ulimit -n 32 && exec "$@"', "limited-server"),
         )
         self.connect().request("POST", "/stuck")
-        self.wait_for(self.out, b"blocked\n")
+        wait_for_output(self.child, self.out, b"blocked\n")
         probe = self.connect()
         self.probe(probe, "/readyz")
         start = self.terminate()
@@ -496,7 +461,7 @@ class ProcessTests(unittest.TestCase):
     def hold(self) -> http.HTTPConnection:
         client = self.connect()
         client.request("POST", "/hold", b"a", {"Content-Length": "2"})
-        self.wait_for(self.out, b"entered\n")
+        wait_for_output(self.child, self.out, b"entered\n")
         return client
 
     def release(self, client: http.HTTPConnection) -> None:
@@ -608,7 +573,7 @@ class ProcessTests(unittest.TestCase):
         self.start(self.fixture, request_ms=250)
         client = self.connect()
         client.request("POST", "/stuck")
-        self.wait_for(self.out, b"blocked\n")
+        wait_for_output(self.child, self.out, b"blocked\n")
         start = self.terminate()
         self.finish(start, outcome="drain_timeout", markers=b"blocked\n")
         self.assertGreaterEqual(time.monotonic() - start, self.budget - CLEANUP_MS / 1000)

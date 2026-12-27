@@ -168,13 +168,13 @@ impl Server {
         }
         let (drain_tx, drain_rx) = watch::channel(());
         let mut connections = JoinSet::new();
-        let mut withdrawal_end = None;
+        let mut withdrawal_deadline = None;
         let listener_error = {
             let mut withdrawal = pin!(async {
                 let received_at = shutdown_signal_at.await;
                 request_slots.close();
                 let deadline = received_at + withdraw;
-                withdrawal_end = Some(deadline);
+                withdrawal_deadline = Some(deadline);
                 sleep_until(deadline).await;
             });
             loop {
@@ -211,16 +211,18 @@ impl Server {
                 }
             }
         };
-        let deadline = withdrawal_end.unwrap_or_else(Instant::now) + drain;
+        let drain_deadline = withdrawal_deadline.unwrap_or_else(Instant::now) + drain;
         drop(listener);
         drop(drain_tx);
-        if !drained_by(connections, deadline).await {
-            return Err(listener_error.map_or(
-                ServerError::DrainTimeout,
-                ServerError::DrainTimeoutAfterListenerFailure,
-            ));
+        match (
+            drained_by(connections, drain_deadline).await,
+            listener_error,
+        ) {
+            (true, None) => Ok(()),
+            (true, Some(kind)) => Err(ServerError::Listener(kind)),
+            (false, None) => Err(ServerError::DrainTimeout),
+            (false, Some(kind)) => Err(ServerError::DrainTimeoutAfterListenerFailure(kind)),
         }
-        listener_error.map_or(Ok(()), |kind| Err(ServerError::Listener(kind)))
     }
 }
 

@@ -18,7 +18,7 @@ Use fixed service names, outcome codes and route templates. Before configuration
 
 The runner constructs `Telemetry::local` or `Telemetry::otlp` and applies `observe` to the assembled Axum router after mounting the gate and fallbacks. The gate marks admission failures on the response so an application returning 503 remains distinguishable. A response event measures time through response creation. It does not confirm delivery. Its root span includes the matched route template when Axum supplies one. Unknown methods collapse to `_OTHER`.
 
-Only a single W3C `traceparent` enters propagation. The boundary checks field widths and canonical encoding before SDK extraction because the SDK also accepts shorter hexadecimal fields. Missing or invalid parents start new traces. Each request gets a fresh server span. External baggage and trace state stay out of the context.
+Only a single W3C `traceparent` enters propagation. The boundary checks field widths and canonical encoding before SDK extraction because the SDK also accepts shorter hexadecimal fields. It rejects extensions on version `00` headers. For other versions, it strips the extension and retains the separating hyphen. This keeps the SDK's whitespace trim from turning a malformed flags field such as `1 ` into a valid hexadecimal value. Missing or invalid parents start new traces. Each request gets a fresh server span. External baggage and trace state stay out of the context.
 
 HTTP metrics may use the service identity, method, route template, status and bounded outcome. Duration is a measurement. Keep trace and span IDs in logs and traces only.
 
@@ -35,9 +35,13 @@ export_timeout_ms = 500
 
 Provide an HTTPS origin and a PEM bundle of current CA certificates up to 64 KiB. Startup checks the original endpoint spelling because URL parsing can discard embedded tabs and origin serialization omits the path and query. Only the supplied roots are trusted. The client uses TLS 1.3, verifies the server name and disables proxies and redirects.
 
+The certificate iterator skips PEM sections of other types. Startup checks that the original UTF-8 bundle has one `-----BEGIN ` marker per loaded CA certificate to catch extra sections.
+
 OTLP/HTTP JSON goes to `/v1/traces` and `/v1/metrics`. The SDK merges environment headers into outgoing requests, so the HTTP adapter clears them before forwarding the JSON request. The SDK's `BatchSpanProcessor` and `PeriodicReader` drive exports on their own threads, so the adapter schedules async reqwest calls on the service's Tokio runtime. The runner sets the service name explicitly. Without the table, OTEL environment variables cannot enable export.
 
 The batch processor queues 256 spans, exports up to 64 at once and drops excess spans. Metrics aggregate separately. The duration histogram records seconds through response creation. The failure counter includes 4xx and 5xx responses, with `outcome=admission_rejected` for capacity and withdrawal refusals. Each send has a timeout and no OTLP retries. Loss or delay at the collector leaves admission and readiness unchanged.
+
+The OTLP SDK accepts any 2xx status and can return success when the collector reports rejected items. The HTTP adapter requires HTTP 200 and a JSON object. Within the optional `partialSuccess` object, the adapter reads `rejectedSpans` for traces or `rejectedDataPoints` for metrics as an unsigned integer or a string that parses as one. A positive count fails the send with `partial_success`. Zero is accepted, as are omitted or `null` values for `partialSuccess` or the count. The adapter reports `http_status` for non-2xx responses and `invalid_response` for other 2xx statuses or malformed bodies.
 
 Check `export_failed` for individual send failures, including final batches. The event names the signal and a bounded reason (`transport`, `deadline`, `http_status`, `invalid_response` or `partial_success`). The `deadline` reason means the shared cleanup cutoff prevented a send or ended its wait. The HTTP client's own timeout counts as `transport`. Collector messages and response bodies stay out of service logs. A collector can reject a trace batch even when the SDK returns success from its shutdown call.
 

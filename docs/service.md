@@ -39,6 +39,8 @@ web = { path = "../../platform/bricks/web" }
 
 In `services/preview/src/main.rs`, give the Layer 2 runner a stable name and a function returning an ordinary Axum router. The product type validates its required settings before bind. Use `http_api::run("preview", router)` with a zero-argument router and omit `[product]` when no product settings are needed.
 
+Call `http_api::run` or `http_api::run_with_product` once from a synchronous `main`. The runner replaces the process-wide panic hook, installs the global tracing subscriber and starts its own Tokio runtime. Leave the global subscriber unset before startup. Calling the runner from an async context can panic.
+
 ```rust
 use std::{num::NonZeroU16, process::ExitCode};
 

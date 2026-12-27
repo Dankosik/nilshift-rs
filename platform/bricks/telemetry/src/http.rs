@@ -30,6 +30,21 @@ use {
 
 use crate::{Providers, TELEMETRY_TARGET, Telemetry};
 
+#[derive(Clone, Copy)]
+enum ResponseOutcome {
+    AdmissionRejected,
+    Responded,
+}
+
+impl ResponseOutcome {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::AdmissionRejected => "admission_rejected",
+            Self::Responded => "responded",
+        }
+    }
+}
+
 impl Telemetry {
     pub fn observe(&self, app: Router, is_admission_rejected: fn(&Response) -> bool) -> Router {
         let service = self.service;
@@ -68,9 +83,9 @@ impl Telemetry {
             async move {
                 let response = next.run(request).await;
                 let outcome = if is_admission_rejected(&response) {
-                    "admission_rejected"
+                    ResponseOutcome::AdmissionRejected
                 } else {
-                    "responded"
+                    ResponseOutcome::Responded
                 };
                 let elapsed = start.elapsed();
                 #[cfg(feature = "otlp")]
@@ -86,7 +101,7 @@ impl Telemetry {
                 info!(
                     target: TELEMETRY_TARGET,
                     event = "response",
-                    outcome,
+                    outcome = outcome.as_str(),
                     status = response.status().as_u16(),
                     duration_ms = elapsed.as_secs_f64() * 1000.0,
                 );
@@ -170,13 +185,13 @@ impl HttpResponseTelemetry {
         method: &'static str,
         route: Option<&str>,
         status: StatusCode,
-        outcome: &'static str,
+        outcome: ResponseOutcome,
         elapsed: Duration,
     ) {
         let mut attributes = vec![
             KeyValue::new("http.request.method", method),
             KeyValue::new("http.response.status_code", i64::from(status.as_u16())),
-            KeyValue::new("outcome", outcome),
+            KeyValue::new("outcome", outcome.as_str()),
         ];
         if let Some(route) = route {
             attributes.push(KeyValue::new("http.route", route.to_owned()));

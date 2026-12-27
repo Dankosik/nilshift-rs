@@ -360,6 +360,14 @@ class ProcessTests(unittest.TestCase):
             self.assertEqual(
                 rejected(self.standalone, "unsupported_feature", *args), "transport.mode"
             )
+            config.write_text(
+                settings(port=port)
+                + '\n[telemetry.otlp]\nendpoint = "https://127.0.0.1:4318"\n'
+                + 'ca_file = "sensitive-missing.pem"\nexport_timeout_ms = 500\n'
+            )
+            self.assertEqual(
+                rejected(self.standalone, "unsupported_feature", *args), "telemetry.otlp"
+            )
             config.write_text(settings(port=port))
             rejected(self.standalone, "bind_failed", *args)
         config.write_text(invalid)

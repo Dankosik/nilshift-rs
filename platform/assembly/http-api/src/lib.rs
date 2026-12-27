@@ -35,9 +35,15 @@ pub fn run_with_product<P: DeserializeOwned>(
 enum StartupFailure {
     Config(config::Error),
     InvalidArguments,
-    InitFailed(&'static str),
-    #[cfg(not(all(feature = "tls", feature = "otlp")))]
-    UnsupportedFeature(&'static str),
+    RuntimeInitFailed,
+    SigtermRegistrationFailed,
+    SigintRegistrationFailed,
+    #[cfg(feature = "otlp")]
+    OtlpInitFailed,
+    #[cfg(not(feature = "otlp"))]
+    UnsupportedOtlp,
+    #[cfg(not(feature = "tls"))]
+    UnsupportedTls,
     BindFailed,
     AddressFailed,
     #[cfg(feature = "tls")]
@@ -54,17 +60,27 @@ impl StartupFailure {
         match error {
             ExportError::Endpoint => config::Error::invalid(config::Otlp::ENDPOINT_FIELD).into(),
             ExportError::Trust => Self::InvalidTrust,
-            ExportError::Initialization => Self::InitFailed(config::Otlp::SECTION_FIELD),
+            ExportError::Initialization => Self::OtlpInitFailed,
         }
     }
 
     fn diagnostic(self) -> (&'static str, &'static str) {
+        const INIT_FAILED: &str = "init_failed";
+        #[cfg(not(all(feature = "tls", feature = "otlp")))]
+        const UNSUPPORTED_FEATURE: &str = "unsupported_feature";
+
         match self {
             Self::Config(error) => (error.class(), error.field()),
             Self::InvalidArguments => ("invalid_arguments", CONFIG_FLAG),
-            Self::InitFailed(field) => ("init_failed", field),
-            #[cfg(not(all(feature = "tls", feature = "otlp")))]
-            Self::UnsupportedFeature(field) => ("unsupported_feature", field),
+            Self::RuntimeInitFailed => (INIT_FAILED, "runtime"),
+            Self::SigtermRegistrationFailed => (INIT_FAILED, "SIGTERM"),
+            Self::SigintRegistrationFailed => (INIT_FAILED, "SIGINT"),
+            #[cfg(feature = "otlp")]
+            Self::OtlpInitFailed => (INIT_FAILED, config::Otlp::SECTION_FIELD),
+            #[cfg(not(feature = "otlp"))]
+            Self::UnsupportedOtlp => (UNSUPPORTED_FEATURE, config::Otlp::SECTION_FIELD),
+            #[cfg(not(feature = "tls"))]
+            Self::UnsupportedTls => (UNSUPPORTED_FEATURE, config::Transport::MODE_FIELD),
             Self::BindFailed => ("bind_failed", config::Server::LISTEN_FIELD),
             Self::AddressFailed => ("address_failed", config::Server::LISTEN_FIELD),
             #[cfg(feature = "tls")]
@@ -166,17 +182,17 @@ fn run_server<P>(
     } = load(&path)?;
     let transport = configure_transport(transport_config)?;
     let (listen, limits) = server_settings(server, &shutdown);
-    let runtime = Runtime::new().map_err(|_| StartupFailure::InitFailed("runtime"))?;
+    let runtime = Runtime::new().map_err(|_| StartupFailure::RuntimeInitFailed)?;
     let telemetry = configure_telemetry(service, otlp, runtime.handle())?;
     let run = runtime.block_on(async {
         let server_app = Server::new(router(product), transport, limits, |app| {
             telemetry.observe(app, web::was_admission_rejected)
         })
         .map_err(|_| config::Error::invalid(config::Server::SECTION_FIELD))?;
-        let mut term =
-            signal(SignalKind::terminate()).map_err(|_| StartupFailure::InitFailed("SIGTERM"))?;
-        let mut interrupt =
-            signal(SignalKind::interrupt()).map_err(|_| StartupFailure::InitFailed("SIGINT"))?;
+        let mut term = signal(SignalKind::terminate())
+            .map_err(|_| StartupFailure::SigtermRegistrationFailed)?;
+        let mut interrupt = signal(SignalKind::interrupt())
+            .map_err(|_| StartupFailure::SigintRegistrationFailed)?;
         let listener = TcpListener::bind(listen)
             .await
             .map_err(|_| StartupFailure::BindFailed)?;
@@ -260,9 +276,7 @@ fn configure_telemetry(
     match otlp_config {
         None => Ok(telemetry::Telemetry::local(service)),
         #[cfg(not(feature = "otlp"))]
-        Some(_) => Err(StartupFailure::UnsupportedFeature(
-            config::Otlp::SECTION_FIELD,
-        )),
+        Some(_) => Err(StartupFailure::UnsupportedOtlp),
         #[cfg(feature = "otlp")]
         Some(otlp) => {
             const MAX_CA_PEM_BYTES: usize = 64 * 1024;
@@ -281,9 +295,7 @@ fn configure_transport(transport_config: config::Transport) -> Result<Transport,
     match transport_config {
         config::Transport::Loopback {} => Ok(Transport::Loopback),
         #[cfg(not(feature = "tls"))]
-        config::Transport::Tls { .. } => Err(StartupFailure::UnsupportedFeature(
-            config::Transport::MODE_FIELD,
-        )),
+        config::Transport::Tls { .. } => Err(StartupFailure::UnsupportedTls),
         #[cfg(feature = "tls")]
         config::Transport::Tls {
             certificate_file,
@@ -314,6 +326,22 @@ fn configure_transport(transport_config: config::Transport) -> Result<Transport,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn initialization_failures_identify_the_failed_component() {
+        for (failure, field) in [
+            (StartupFailure::RuntimeInitFailed, "runtime"),
+            (StartupFailure::SigtermRegistrationFailed, "SIGTERM"),
+            (StartupFailure::SigintRegistrationFailed, "SIGINT"),
+            #[cfg(feature = "otlp")]
+            (
+                StartupFailure::from_otlp(telemetry::ExportError::Initialization),
+                "telemetry.otlp",
+            ),
+        ] {
+            assert_eq!(failure.diagnostic(), ("init_failed", field));
+        }
+    }
 
     #[test]
     fn cleanup_shares_the_remaining_budget_with_local_logs() {

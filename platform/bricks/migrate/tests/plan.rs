@@ -56,16 +56,14 @@ fn malformed_sources_are_rejected_before_connection_without_echoing_input() {
         Plan::new("migrate", &[], &[CHECK]),
         Err(Error::Sources)
     ));
-    for sql in [
-        " ",
-        "-- no-transaction\nCREATE INDEX CONCURRENTLY lookup ON app.items(id)",
-    ] {
-        let invalid = File { sql, ..INITIAL };
-        assert!(matches!(
-            Plan::new("migrate", &[invalid], &[CHECK]),
-            Err(Error::Sources)
-        ));
-    }
+    let invalid = File {
+        sql: " ",
+        ..INITIAL
+    };
+    assert!(matches!(
+        Plan::new("migrate", &[invalid], &[CHECK]),
+        Err(Error::Sources)
+    ));
     for name in [
         "app_indexes",
         "items.primary_key",
@@ -84,4 +82,14 @@ fn malformed_sources_are_rejected_before_connection_without_echoing_input() {
         Plan::new("migrate", &[INITIAL], &[empty]),
         Err(Error::Sources)
     ));
+}
+
+#[test]
+fn plan_admits_a_declared_concurrent_index() {
+    let index = File {
+        filename: "00002_lookup.sql",
+        sql: "-- no-transaction\nCREATE INDEX CONCURRENTLY IF NOT EXISTS lookup ON app.items(id)",
+    };
+    let plan = Plan::new("migrate", &[INITIAL, index], &[CHECK]).unwrap();
+    assert_eq!(plan.filenames().last(), Some("00002_lookup.sql"));
 }

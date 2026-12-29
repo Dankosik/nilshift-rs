@@ -83,8 +83,18 @@ pub(super) async fn apply(
     file: &Migration,
     pid: i32,
 ) -> Result<(), Error> {
+    if file.no_tx {
+        sqlx::query(file.sql.clone())
+            .execute(&mut *conn)
+            .await
+            .map_err(|err| Error::Apply(file.version).database(err))?;
+    }
     let mut tx = conn.begin().await.map_err(|_| Error::Session)?;
-    tx.apply(LEDGER, file).await.map_err(migration)?;
+    if file.no_tx {
+        tx.skip(LEDGER, file).await.map_err(migration)?;
+    } else {
+        tx.apply(LEDGER, file).await.map_err(migration)?;
+    }
     sqlx::query("INSERT INTO migrations.applied_versions (version) VALUES ($1)")
         .bind(file.version)
         .execute(&mut *tx)

@@ -277,7 +277,6 @@ impl File {
             || !version.bytes().all(|c| c.is_ascii_digit())
             || !identifier(slug)
             || self.sql.trim().is_empty()
-            || self.sql.starts_with("-- no-transaction")
         {
             return Err(Error::Sources);
         }
@@ -290,7 +289,7 @@ impl File {
             self.filename.into(),
             MigrationType::Simple,
             self.sql.into_sql_str(),
-            false,
+            self.sql.starts_with("-- no-transaction"),
         ))
     }
 }

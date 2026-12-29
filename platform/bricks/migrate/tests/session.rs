@@ -293,25 +293,27 @@ async fn killed_queue_session_cannot_continue_and_a_fresh_plan_takes_the_lock() 
     Ok(())
 }
 
+async fn interrupt_checksum(conn: &mut PgConnection) -> sqlx::Result<()> {
+    conn.execute(
+        "CREATE FUNCTION migrations.interrupt() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                PERFORM pg_terminate_backend(pg_backend_pid());
+                RETURN NEW;
+            END
+         $$;
+         CREATE TRIGGER interrupt AFTER INSERT ON migrations._sqlx_migrations
+            FOR EACH ROW WHEN (NEW.version = 3) EXECUTE FUNCTION migrations.interrupt()",
+    )
+    .await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn killing_the_ledger_writer_rolls_back_only_the_uncommitted_file() -> Result<()> {
     let mut observer = reset().await?;
     let plan = Plan::new("migrate", &[INITIAL, POPULATE, PENDING], &[CHECK])?;
     let failed = plan
-        .run_with_queue(connect().await?, deadline(), async |conn| {
-            conn.execute(
-                "CREATE FUNCTION migrations.interrupt() RETURNS trigger LANGUAGE plpgsql AS $$
-                BEGIN
-                    PERFORM pg_terminate_backend(pg_backend_pid());
-                    RETURN NEW;
-                END
-             $$;
-             CREATE TRIGGER interrupt AFTER INSERT ON migrations._sqlx_migrations
-                FOR EACH ROW WHEN (NEW.version = 3) EXECUTE FUNCTION migrations.interrupt()",
-            )
-            .await?;
-            Ok(())
-        })
+        .run_with_queue(connect().await?, deadline(), interrupt_checksum)
         .await
         .unwrap_err();
     assert_eq!((failed.applied, failed.reason), (1, Error::Session));
@@ -329,6 +331,89 @@ async fn killing_the_ledger_writer_rolls_back_only_the_uncommitted_file() -> Res
         .execute("DROP FUNCTION migrations.interrupt() CASCADE")
         .await?;
     assert_eq!(plan.run(connect().await?, deadline()).await?, 2);
+    assert_eq!(plan.run(connect().await?, deadline()).await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn concurrent_index_survives_interrupted_history_and_reconciles_on_safe_rerun() -> Result<()>
+{
+    let mut observer = reset().await?;
+    let index = File {
+        filename: "00003_lookup.sql",
+        sql: "-- no-transaction\nCREATE INDEX CONCURRENTLY IF NOT EXISTS lookup ON app.items(label)",
+    };
+    let check = Check {
+        name: "items.lookup",
+        sql: "SELECT indisvalid AND indisready AND indrelid = 'app.items'::regclass
+              AND indnkeyatts = 1 AND pg_get_indexdef(indexrelid, 1, false) = 'label'
+              FROM pg_index WHERE indexrelid = 'app.lookup'::regclass",
+    };
+    let plan = Plan::new("migrate", &[INITIAL, index], &[check])?;
+    let err = plan
+        .run_with_queue(connect().await?, deadline(), interrupt_checksum)
+        .await
+        .unwrap_err();
+    assert_eq!((err.applied, err.reason), (1, Error::Session));
+    assert!(
+        sqlx::query_scalar::<_, bool>(check.sql)
+            .fetch_one(&mut observer)
+            .await?
+    );
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT NOT EXISTS (SELECT FROM migrations.applied_versions WHERE version = 3)
+            AND NOT EXISTS (SELECT FROM migrations._sqlx_migrations WHERE version = 3)"
+        )
+        .fetch_one(&mut observer)
+        .await?
+    );
+    observer
+        .execute("DROP FUNCTION migrations.interrupt() CASCADE")
+        .await?;
+    let lost = Check {
+        name: "after_commit",
+        sql: "SELECT pg_terminate_backend(pg_backend_pid())",
+    };
+    let err = Plan::new("migrate", &[INITIAL, index], &[check, lost])?
+        .run(connect().await?, deadline())
+        .await
+        .unwrap_err();
+    assert_eq!((err.applied, err.reason), (1, Error::Session));
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT description = '00003_lookup.sql' AND checksum = sha384(convert_to($1,'UTF8'))
+           AND success AND versions.xmin = ledger.xmin
+         FROM migrations.applied_versions versions
+         JOIN migrations._sqlx_migrations ledger USING (version)
+         WHERE version = 3"
+        )
+        .bind(index.sql)
+        .fetch_one(&mut observer)
+        .await?
+    );
+    assert_eq!(plan.run(connect().await?, deadline()).await?, 0);
+    observer
+        .execute("DELETE FROM migrations._sqlx_migrations WHERE version = 3")
+        .await?;
+    let err = plan.run(connect().await?, deadline()).await.unwrap_err();
+    assert_eq!((err.applied, err.reason), (0, Error::History));
+    Ok(())
+}
+
+#[tokio::test]
+async fn journal_read_revoked_during_migration_fails_after_commit() -> Result<()> {
+    let mut observer = reset().await?;
+    let revoke = File {
+        filename: "00002_revoke.sql",
+        sql: "REVOKE SELECT ON migrations.applied_versions FROM CURRENT_USER",
+    };
+    let plan = Plan::new("migrate", &[INITIAL, revoke], &[CHECK])?;
+    let err = plan.run(connect().await?, deadline()).await.unwrap_err();
+    assert_eq!((err.applied, err.reason), (2, Error::History));
+    observer
+        .execute("GRANT SELECT ON migrations.applied_versions TO CURRENT_USER")
+        .await?;
     assert_eq!(plan.run(connect().await?, deadline()).await?, 0);
     Ok(())
 }
@@ -373,25 +458,54 @@ async fn checks_require_one_read_only_true_and_redact_errors_on_failure() -> Res
 #[tokio::test]
 async fn invalid_index_stops_the_plan_until_repaired() -> Result<()> {
     let mut observer = reset().await?;
-    Plan::new("migrate", &[INITIAL, POPULATE], &[CHECK])?
-        .run(connect().await?, deadline())
-        .await?;
-    let err = observer
-        .execute("CREATE UNIQUE INDEX CONCURRENTLY unique_label ON app.items (label)")
-        .await
-        .unwrap_err();
-    assert_eq!(
-        err.as_database_error().unwrap().code().as_deref(),
-        Some("23505")
+    let index = File {
+        filename: "00004_unique_label.sql",
+        sql: "-- no-transaction\nCREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS unique_label ON app.items(label)",
+    };
+    let plan = Plan::new("migrate", &[INITIAL, POPULATE, index], &[CHECK])?;
+    let err = plan.run(connect().await?, deadline()).await.unwrap_err();
+    assert_eq!((err.applied, err.reason), (2, Error::Apply(4)));
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT NOT indisvalid FROM pg_index WHERE indexrelid = 'app.unique_label'::regclass"
+        )
+        .fetch_one(&mut observer)
+        .await?
     );
-    let plan = Plan::new("migrate", &[INITIAL, POPULATE, PENDING], &[CHECK])?;
     let err = plan.run(connect().await?, deadline()).await.unwrap_err();
     assert_eq!(
         (err.applied, err.reason),
         (0, Error::Postcondition("app_indexes"))
     );
-    observer.execute("DROP INDEX app.unique_label").await?;
+    observer
+        .execute("DROP INDEX CONCURRENTLY app.unique_label")
+        .await?;
+    let applied = Plan::new("migrate", &[INITIAL, POPULATE], &[CHECK])?;
+    let err = applied
+        .run_with_queue(connect().await?, deadline(), async |conn| {
+            let err = conn.execute(index.sql).await.unwrap_err();
+            assert_eq!(
+                err.as_database_error().unwrap().code().as_deref(),
+                Some("23505")
+            );
+            Ok(())
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (err.applied, err.reason),
+        (0, Error::Postcondition("app_indexes"))
+    );
+    observer
+        .execute("DROP INDEX CONCURRENTLY app.unique_label")
+        .await?;
+    observer
+        .execute("DELETE FROM app.items WHERE id = 2")
+        .await?;
     assert_eq!(plan.run(connect().await?, deadline()).await?, 1);
+    assert!(sqlx::query_scalar::<_, bool>(
+        "SELECT indisvalid AND indisunique FROM pg_index WHERE indexrelid = 'app.unique_label'::regclass"
+    ).fetch_one(&mut observer).await?);
     Ok(())
 }
 

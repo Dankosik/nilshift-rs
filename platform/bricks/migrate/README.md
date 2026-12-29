@@ -30,9 +30,12 @@ change the backend while the plan still owns the same client socket.
 
 - Name files `00001_example.sql` with distinct positive five-digit versions.
   The plan orders them by version. Append higher versions and preserve all
-  released names and bytes. Use transactional SQL only. Never include explicit
-  transaction control. The plan rejects SQLx's `-- no-transaction` directive.
+  released names and bytes. Never include explicit transaction control.
   Release tooling must lint transaction control and validate SQL separately.
+- Use a transaction by default. To build an index concurrently, put
+  `-- no-transaction` at byte zero on its own first line. Supply a single
+  idempotent statement such as `CREATE INDEX CONCURRENTLY IF NOT EXISTS`.
+  The service owns repeat safety and a check for the exact index definition.
 - For queue changes, use `plan.run_with_queue(connection, deadline, upgrade)`.
   The async function borrows the locked connection exclusively. It must use
   that session for all queue changes, maintain its own ledger, finish its
@@ -49,12 +52,20 @@ change the backend while the plan still owns the same client socket.
 
 On a fresh installation both `app` and `migrations` must be empty. The plan
 creates `migrations.applied_versions` with an initial version zero and the
-SQLx ledger `migrations._sqlx_migrations`. Each service file commits its SQL,
-ordered version, exact filename in `description` and SQLx SHA-384 checksum
-together. The two tables must agree with the same prefix before any queue
-or service work and with the full release before success.
+SQLx ledger `migrations._sqlx_migrations`. Each history transaction records
+the ordered version, exact filename in `description` and SQLx SHA-384 checksum
+together. Transactional SQL commits in that same transaction. The two tables
+must agree with the same prefix before any queue or service work and with
+the full release before success.
 
-On failure, `Failure.applied` counts only confirmed commits in this run.
+Nontransactional SQL runs first on the locked session. An interruption can
+leave a new index without a history entry. Inspect its definition and validity
+before rerunning the identical file. A matching name alone can hide a different
+definition. If a failed build left an invalid index, drop it concurrently and
+correct the cause first. The plan refuses invalid indexes on entry. A fresh
+run executes any unrecorded statement again before recording its version.
+
+On failure, `Failure.applied` counts only confirmed history commits in this run.
 A deadline, dropped future or lost session can leave further outcomes unknown.
 Stop. Confirm the lock is free, compare both histories with the released
 artifacts, and inspect actual objects and the queue ledger. Recover missing

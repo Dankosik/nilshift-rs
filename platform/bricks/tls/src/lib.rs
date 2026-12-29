@@ -4,6 +4,10 @@ use rustls::pki_types::{CertificateDer, DnsName, PrivateKeyDer, pem::PemObject};
 use rustls::{ServerConfig, crypto::aws_lc_rs, version::TLS13};
 use x509_parser::{certificate::X509Certificate, extensions::GeneralName, parse_x509_certificate};
 
+mod roots;
+
+pub use roots::{InvalidTrust, Roots, ca_roots, load_roots};
+
 #[derive(Debug)]
 pub struct InvalidIdentity;
 
@@ -49,7 +53,33 @@ pub fn server_config(chain_pem: &[u8], key_pem: &[u8]) -> Result<ServerConfig, I
 
 fn pem_sections(input: &[u8]) -> Result<usize, InvalidIdentity> {
     let text = str::from_utf8(input).map_err(|_| InvalidIdentity)?;
-    Ok(text.matches("-----BEGIN ").count())
+    let mut markers = text.lines().map(str::trim_end).filter(|line| {
+        let line = line.trim_start();
+        line.starts_with('-')
+            && matches!(
+                line.trim_start_matches('-').split_whitespace().next(),
+                Some("BEGIN" | "END")
+            )
+    });
+    let mut count = 0;
+    while let Some(begin) = markers.next() {
+        let tag = begin
+            .strip_prefix("-----BEGIN ")
+            .and_then(|s| s.strip_suffix("-----"))
+            .ok_or(InvalidIdentity)?;
+        let end = markers
+            .next()
+            .and_then(|s| s.strip_prefix("-----END "))
+            .and_then(|s| s.strip_suffix("-----"));
+        if tag.trim() != tag || tag.is_empty() || end != Some(tag) {
+            return Err(InvalidIdentity);
+        }
+        count += 1;
+    }
+    if count != text.matches("-----BEGIN ").count() {
+        return Err(InvalidIdentity);
+    }
+    Ok(count)
 }
 
 fn usable_dns_name(name: &str) -> bool {

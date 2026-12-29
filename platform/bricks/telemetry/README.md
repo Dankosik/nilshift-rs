@@ -35,7 +35,7 @@ export_timeout_ms = 500
 
 Provide an HTTPS origin and a PEM bundle of current CA certificates up to 64 KiB. Startup checks the original endpoint spelling because URL parsing can discard embedded tabs and origin serialization omits the path and query. Only the supplied roots are trusted. The client uses TLS 1.3, verifies the server name and disables proxies and redirects.
 
-The certificate iterator skips PEM sections of other types. Startup checks that the original UTF-8 bundle has one `-----BEGIN ` marker per loaded CA certificate to catch extra sections.
+The [TLS loader](../tls/README.md#client-trust) requires complete, matching PEM boundaries. A leaf certificate, a non-certificate section or a damaged certificate rejects the entire collector bundle. A CA with key usage restrictions must permit certificate signing.
 
 OTLP/HTTP JSON goes to `/v1/traces` and `/v1/metrics`. The SDK merges environment headers into outgoing requests, so the HTTP adapter clears them before forwarding the JSON request. The SDK's `BatchSpanProcessor` and `PeriodicReader` drive exports on their own threads, so the adapter schedules async reqwest calls on the service's Tokio runtime. The runner sets the service name explicitly. Without the table, OTEL environment variables cannot enable export.
 

@@ -272,6 +272,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "serde",
+ "serde_ignored",
  "tempfile",
  "toml",
 ]
@@ -1985,6 +1986,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde_ignored"
+version = "0.1.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "115dffd5f3853e06e746965a20dcbae6ee747ae30b543d91b0e089668bb07798"
+dependencies = [
+ "serde",
+ "serde_core",
+]
+
+[[package]]
 name = "serde_json"
 version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2399,11 +2410,11 @@ dependencies = [
  "reqwest",
  "rustls",
  "serde_json",
+ "tls",
  "tokio",
  "tower",
  "tracing",
  "tracing-subscriber",
- "x509-parser",
 ]
 
 [[package]]
@@ -2497,8 +2508,12 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 name = "tls"
 version = "0.1.0"
 dependencies = [
+ "config",
+ "pem",
  "rcgen",
  "rustls",
+ "serde",
+ "tempfile",
  "tokio",
  "tokio-rustls",
  "x509-parser",

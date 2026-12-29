@@ -1,110 +1,20 @@
-use std::{
-    fmt,
-    fs::OpenOptions,
-    io::Read,
-    net::SocketAddr,
-    num::{NonZeroU64, NonZeroUsize},
-    os::unix::fs::OpenOptionsExt,
-    path::{Path, PathBuf},
-    time::{Duration, Instant},
-};
+use std::{fmt, fs::OpenOptions, io::Read, os::unix::fs::OpenOptionsExt, path::Path};
 
-use serde::{Deserialize, Deserializer, de::DeserializeOwned};
+use serde::de::DeserializeOwned;
 
-const CONFIG_BYTES: usize = 64 * 1024;
+mod http;
+
+pub use http::{Config, Otlp, Server, Shutdown, Transport, load, load_with_product};
+
 const CONFIG_FILE_FIELD: &str = "file";
-const PRODUCT_FIELD: &str = "product";
-const SHUTDOWN_FIELD: &str = "shutdown";
-
-pub struct Config<P> {
-    pub server: Server,
-    pub transport: Transport,
-    pub shutdown: Shutdown,
-    pub otlp: Option<Otlp>,
-    pub product: P,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Server {
-    pub listen: SocketAddr,
-    pub max_connections: NonZeroUsize,
-    pub max_in_flight: NonZeroUsize,
-    pub max_body_bytes: NonZeroUsize,
-    #[serde(rename = "header_timeout_ms", deserialize_with = "millis")]
-    pub header_timeout: Duration,
-    #[serde(rename = "request_timeout_ms", deserialize_with = "millis")]
-    pub request_timeout: Duration,
-    #[serde(rename = "write_timeout_ms", deserialize_with = "millis")]
-    pub write_timeout: Duration,
-    #[serde(rename = "idle_timeout_ms", deserialize_with = "millis")]
-    pub idle_timeout: Duration,
-}
-
-impl Server {
-    pub const SECTION_FIELD: &str = "server";
-    pub const LISTEN_FIELD: &str = "server.listen";
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "mode", rename_all = "lowercase", deny_unknown_fields)]
-pub enum Transport {
-    Loopback {},
-    Tls {
-        certificate_file: PathBuf,
-        private_key_file: PathBuf,
-        #[serde(rename = "handshake_timeout_ms", deserialize_with = "millis")]
-        handshake_timeout: Duration,
-    },
-}
-
-impl Transport {
-    pub const SECTION_FIELD: &str = "transport";
-    pub const MODE_FIELD: &str = "transport.mode";
-    pub const CERTIFICATE_FILE_FIELD: &str = "transport.certificate_file";
-    pub const PRIVATE_KEY_FILE_FIELD: &str = "transport.private_key_file";
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Shutdown {
-    #[serde(rename = "withdraw_ms", deserialize_with = "millis")]
-    pub withdraw: Duration,
-    #[serde(rename = "drain_ms", deserialize_with = "millis")]
-    pub drain: Duration,
-    #[serde(rename = "cleanup_ms", deserialize_with = "millis")]
-    pub cleanup: Duration,
-}
-
-impl Shutdown {
-    pub fn total_budget(&self) -> Duration {
-        let Self {
-            withdraw,
-            drain,
-            cleanup,
-        } = *self;
-        withdraw + drain + cleanup
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Otlp {
-    pub endpoint: String,
-    pub ca_file: PathBuf,
-    #[serde(rename = "export_timeout_ms", deserialize_with = "millis")]
-    pub export_timeout: Duration,
-}
-
-impl Otlp {
-    pub const SECTION_FIELD: &str = "telemetry.otlp";
-    pub const ENDPOINT_FIELD: &str = "telemetry.otlp.endpoint";
-    pub const CA_FILE_FIELD: &str = "telemetry.otlp.ca_file";
-}
+const SETTINGS_BYTES: usize = 1 << 20;
+const SECRET_BYTES: usize = 1 << 20;
 
 #[derive(Debug)]
 enum ErrorClass {
     InvalidConfig,
+    InvalidSecret,
+    InvalidTrust,
     InvalidUtf8,
     OpenFailed,
     StatFailed,
@@ -127,9 +37,18 @@ impl Error {
         }
     }
 
+    pub fn invalid_trust(field: &'static str) -> Self {
+        Self {
+            class: ErrorClass::InvalidTrust,
+            field,
+        }
+    }
+
     pub const fn class(&self) -> &'static str {
         match self.class {
             ErrorClass::InvalidConfig => "invalid_config",
+            ErrorClass::InvalidSecret => "invalid_secret",
+            ErrorClass::InvalidTrust => "invalid_trust",
             ErrorClass::InvalidUtf8 => "invalid_utf8",
             ErrorClass::OpenFailed => "open_failed",
             ErrorClass::StatFailed => "stat_failed",
@@ -152,18 +71,43 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-pub fn load(path: &Path) -> Result<Config<()>, Error> {
-    load_config(path, |product_table| match product_table {
-        None => Ok(()),
-        Some(_) => Err(Error::invalid(PRODUCT_FIELD)),
-    })
+pub fn load_settings<T: DeserializeOwned>(path: &Path) -> Result<T, Error> {
+    load_document(path, SETTINGS_BYTES)
 }
 
-pub fn load_with_product<P: DeserializeOwned>(path: &Path) -> Result<Config<P>, Error> {
-    load_config(path, |product_table| {
-        let table = product_table.ok_or_else(|| Error::invalid(PRODUCT_FIELD))?;
-        decode_section(table, PRODUCT_FIELD)
-    })
+pub struct Secret(String);
+
+impl Secret {
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Secret([redacted])")
+    }
+}
+
+pub fn read_secret(path: &Path, field: &'static str) -> Result<Secret, Error> {
+    let invalid = Error {
+        class: ErrorClass::InvalidSecret,
+        field,
+    };
+    let bytes = read_regular_file(path, SECRET_BYTES, field)?;
+    let Ok(mut secret) = String::from_utf8(bytes) else {
+        return Err(invalid);
+    };
+    if secret.ends_with('\n') {
+        secret.pop();
+        if secret.ends_with('\r') {
+            secret.pop();
+        }
+    }
+    if secret.trim().is_empty() || secret.contains(['\0', '\n', '\r']) {
+        return Err(invalid);
+    }
+    Ok(Secret(secret))
 }
 
 pub fn read_regular_file(
@@ -172,135 +116,59 @@ pub fn read_regular_file(
     field: &'static str,
 ) -> Result<Vec<u8>, Error> {
     let failure = |class| Error { class, field };
+    if max_bytes == 0 {
+        return Err(failure(ErrorClass::ReadFailed));
+    }
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
         .open(path)
         .map_err(|_| failure(ErrorClass::OpenFailed))?;
-    if !file
+    let metadata = file
         .metadata()
-        .map_err(|_| failure(ErrorClass::StatFailed))?
-        .is_file()
-    {
+        .map_err(|_| failure(ErrorClass::StatFailed))?;
+    if !metadata.is_file() {
         return Err(failure(ErrorClass::NotRegular));
     }
+    let size = metadata.len();
+    if size > max_bytes as u64 {
+        return Err(failure(ErrorClass::TooLarge));
+    }
     let mut bytes = Vec::new();
-    file.take((max_bytes as u64).saturating_add(1))
+    file.take(size.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|_| failure(ErrorClass::ReadFailed))?;
     if bytes.len() > max_bytes {
         return Err(failure(ErrorClass::TooLarge));
     }
+    if bytes.len() as u64 != size {
+        return Err(failure(ErrorClass::ReadFailed));
+    }
     Ok(bytes)
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Document {
-    server: toml::Table,
-    transport: toml::Table,
-    shutdown: toml::Table,
-    telemetry: Option<toml::Table>,
-    product: Option<toml::Table>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Telemetry {
-    otlp: toml::Table,
-}
-
-fn load_config<P>(
-    path: &Path,
-    decode_product: impl FnOnce(Option<toml::Table>) -> Result<P, Error>,
-) -> Result<Config<P>, Error> {
-    let bytes = read_regular_file(path, CONFIG_BYTES, CONFIG_FILE_FIELD)?;
+fn load_document<T: DeserializeOwned>(path: &Path, limit: usize) -> Result<T, Error> {
+    let bytes = read_regular_file(path, limit, CONFIG_FILE_FIELD)?;
     let input = str::from_utf8(&bytes).map_err(|_| Error {
         class: ErrorClass::InvalidUtf8,
         field: CONFIG_FILE_FIELD,
     })?;
-    let Document {
-        server,
-        transport,
-        shutdown,
-        telemetry,
-        product: product_table,
-    } = toml::from_str(input).map_err(|_| Error::invalid("document"))?;
-    let otlp = match telemetry {
-        Some(table) => {
-            let Telemetry { otlp } = decode_section(table, "telemetry")?;
-            Some(decode_section(otlp, Otlp::SECTION_FIELD)?)
-        }
-        None => None,
-    };
-    let config = Config {
-        server: decode_section(server, Server::SECTION_FIELD)?,
-        transport: decode_section(transport, Transport::SECTION_FIELD)?,
-        shutdown: decode_section(shutdown, SHUTDOWN_FIELD)?,
-        otlp,
-        product: decode_product(product_table)?,
-    };
-    config.validate()?;
-    Ok(config)
-}
-
-impl<P> Config<P> {
-    fn validate(&self) -> Result<(), Error> {
-        let listen = self.server.listen;
-        let is_loopback = listen.ip().is_loopback();
-        match &self.transport {
-            Transport::Loopback {} => {
-                if !is_loopback {
-                    return Err(Error::invalid(Server::LISTEN_FIELD));
-                }
-            }
-            Transport::Tls {
-                certificate_file,
-                private_key_file,
-                ..
-            } => {
-                if !is_loopback && listen.port() == 0 {
-                    return Err(Error::invalid(Server::LISTEN_FIELD));
-                }
-                if certificate_file.is_empty() {
-                    return Err(Error::invalid(Transport::CERTIFICATE_FILE_FIELD));
-                }
-                if private_key_file.is_empty() {
-                    return Err(Error::invalid(Transport::PRIVATE_KEY_FILE_FIELD));
-                }
-            }
-        }
-        if let Some(otlp) = &self.otlp {
-            if otlp.endpoint.trim().is_empty() {
-                return Err(Error::invalid(Otlp::ENDPOINT_FIELD));
-            }
-            if otlp.ca_file.is_empty() {
-                return Err(Error::invalid(Otlp::CA_FILE_FIELD));
-            }
-        }
-        let shutdown = &self.shutdown;
-        if shutdown.drain < self.server.request_timeout + self.server.write_timeout {
-            return Err(Error::invalid("shutdown.drain_ms"));
-        }
-        let total = shutdown.total_budget();
-        if total.as_millis() > u128::from(u64::MAX) || Instant::now().checked_add(total).is_none() {
-            return Err(Error::invalid(SHUTDOWN_FIELD));
-        }
-        Ok(())
+    let table = toml::de::DeTable::parse(input).map_err(|_| Error::invalid("document"))?;
+    if table.get_ref().is_empty() {
+        return Err(Error::invalid("document"));
     }
+    decode_section(toml::de::Deserializer::from(table), "document")
 }
 
-fn decode_section<T: DeserializeOwned>(
-    table: toml::Table,
+fn decode_section<'de, T: DeserializeOwned>(
+    table: impl serde::Deserializer<'de>,
     field: &'static str,
 ) -> Result<T, Error> {
-    table.try_into().map_err(|_| Error::invalid(field))
-}
-
-fn millis<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Error> {
-    let value = Duration::from_millis(NonZeroU64::deserialize(deserializer)?.get());
-    if Instant::now().checked_add(value).is_none() {
-        return Err(serde::de::Error::custom("invalid deadline"));
+    let mut ignored = false;
+    let settings =
+        serde_ignored::deserialize(table, |_| ignored = true).map_err(|_| Error::invalid(field))?;
+    if ignored {
+        return Err(Error::invalid(field));
     }
-    Ok(value)
+    Ok(settings)
 }

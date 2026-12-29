@@ -2,6 +2,21 @@
 
 A team should be able to give a developer or coding agent a product brief tonight and review a credible backend for frontend integration in the morning. The brief describes users, permissions, data and outcomes. Most of the work should be about those decisions.
 
+## One architecture in Go and Rust
+
+We aim for architectural and functional parity with
+[Go nilshift](https://github.com/Dankosik/nilshift). A team choosing Rust
+should inherit the same decisions about which process owns a resource,
+what commits together, how components cooperate and what an operator can
+recover. A caller who loses a reply should have the same safe next action
+in either language.
+
+Developers should still recognize ordinary Rust. Ownership can prevent a
+second use of a transaction. An enum can distinguish rollback from a lost
+acknowledgement. The [parity decision](decisions/008-go-parity.md) defines
+what must carry over. The [roadmap](roadmap.md) identifies the Go evidence
+and the checks still owed for each capability.
+
 ## A useful division of work
 
 | The foundation should settle once | Each product owns |

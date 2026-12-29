@@ -61,10 +61,15 @@ For an independent reaction, the writer stores an immutable publication job with
 
 ## Delivery sequence
 
-1. **Phase 0** tests protected operations, transactional jobs, cancellation, process boundaries and recovery.
-2. **Foundation** delivers a runnable stateless service with configuration, transport, telemetry and graceful shutdown. Verify an independent copy without the upstream checkout.
-3. **Stateful service** adds invitations, migrations, authorization, idempotency, local jobs, a real provider adapter and a second product brief. This is the first proposed release boundary.
-4. **Independent services** add delegated RPC and durable messaging with repair paths.
-5. **Commercial workflows** test conflicting reservations, payment uncertainty and reconciliation.
+The [Tier 1 and Tier 2 roadmap](roadmap.md) lists parallel tasks,
+dependencies and acceptance checks. Phase 0 supplied isolated evidence.
+Foundation establishes stateless HTTP. The next platform milestones cover
+protected writes, local jobs and external effects. Independent services add
+RPC and durable messaging when ownership requires them.
+
+Product examples are deferred. The proposed first stateful release still
+needs an independent product trial covering authorization, lost replies and
+real delivery. Commercial workflows can later test contested reservations,
+payment uncertainty and reconciliation.
 
 [Decision register](decisions/README.md)

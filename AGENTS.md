@@ -4,6 +4,12 @@ Your first commit should be a feature. Give product developers and coding agents
 
 **Think like a maintainer.** You are responsible for the code you write and the decisions you make. Exercise independent engineering judgment. Make choices as if you will be the one maintaining, debugging, and evolving this project for years to come.
 
+## Go parity
+
+- [Go nilshift](https://github.com/Dankosik/nilshift) is the canonical reference for platform architecture and functionality. Before a platform change, open the [roadmap](docs/roadmap.md) at the task, inspect the pinned Go decision, implementation, real caller, tests and relevant recovery guidance. Check the affected paths for later changes on Go main.
+- Preserve ownership, component interactions and observable behavior. Choose idiomatic Rust types, crates and lifetimes. Apply [ADR 008](docs/decisions/008-go-parity.md) when evidence conflicts or a guarantee would change.
+- Verify equivalent success, refusal and recovery scenarios. Report the Go revision compared, Rust evidence and remaining differences. An unread reference or missing capability stays open.
+
 ## Product rules
 
 - Copy the platform once per product. Each executable selects its own dependencies, privileges and lifecycle. An unused capability must cost no platform code in that binary and require no server, migrations, secrets or configuration.

@@ -5,7 +5,7 @@ use postgres::{
 };
 use sqlx::{
     ConnectOptions, Connection, Executor, PgConnection, PgPool,
-    postgres::{PgConnectOptions, PgSslMode},
+    postgres::{PgConnectOptions, PgPoolOptions, PgSslMode},
 };
 use std::{env, path::PathBuf, time::Duration};
 use tokio::time::Instant;
@@ -34,7 +34,7 @@ fn deadline() -> Instant {
     Instant::now() + Duration::from_secs(5)
 }
 
-async fn direct(user: &str) -> PgConnection {
+fn options(user: &str) -> PgConnectOptions {
     let cfg = config(user);
     PgConnectOptions::new_without_pgpass()
         .host("127.0.0.1")
@@ -44,9 +44,10 @@ async fn direct(user: &str) -> PgConnection {
         .password(cfg.password.expose())
         .ssl_mode(PgSslMode::VerifyFull)
         .ssl_root_cert_from_pem(cfg.roots.into_pem())
-        .connect()
-        .await
-        .unwrap()
+}
+
+async fn direct(user: &str) -> PgConnection {
+    options(user).connect().await.unwrap()
 }
 
 async fn open(user: &str, purpose: Purpose) -> Result<PgPool, Error> {
@@ -222,6 +223,31 @@ async fn pool_is_exercised_before_handoff() {
         )
     );
     pool.close().await;
+}
+
+#[tokio::test]
+async fn cancellation_in_a_successful_checkout_prevents_handoff() {
+    let token = CancellationToken::new();
+    let cancel = token.clone();
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .before_acquire(move |_, _| {
+            cancel.cancel();
+            Box::pin(async { Ok(true) })
+        })
+        .connect_with(options("ledger_app"))
+        .await
+        .unwrap();
+    assert!(!token.is_cancelled());
+    assert_eq!(
+        checkout(&pool, deadline(), &token).await.unwrap_err(),
+        Error::Cancelled
+    );
+    assert!(token.is_cancelled());
+    let next = CancellationToken::new();
+    let conn = checkout(&pool, deadline(), &next).await.unwrap();
+    release(conn, deadline(), &next).await.unwrap();
+    close(&pool, deadline()).await.unwrap();
 }
 
 #[tokio::test]
@@ -488,7 +514,7 @@ async fn grants_are_live_on_an_idle_backend_and_replacements_must_pass_session_c
         .execute("REVOKE CREATE ON SCHEMA app FROM ledger_worker")
         .await
         .unwrap();
-    assert_eq!(replacement.unwrap_err(), Error::AcquireTimeout);
+    assert_eq!(replacement.unwrap_err(), Error::Target);
     assert_eq!(initial.unwrap_err(), Error::Target);
     let replacement = checkout(&pool, deadline(), &cancel).await.unwrap();
     release(replacement, deadline(), &cancel).await.unwrap();

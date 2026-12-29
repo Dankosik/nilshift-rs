@@ -16,8 +16,11 @@ the owner. Keep `PG*` variables out of the environment.
 
 Pool opening exercises a session. Every new backend passes [the session
 check](src/session.sql) before use, including a replacement after a disconnect.
-A failed initial check stops startup. SQLx retries a rejected replacement up to
-the pool acquire limit. A standby can lag behind a revocation, so every purpose
+A failed initial check stops startup. `checkout` reports a rejected replacement
+before SQLx retries it, keeping role drift distinct from pool saturation. The
+rejection belongs to the acquisition that ran the connection hook. Raw SQLx
+acquisition still rejects the backend but may retry until timeout.
+A standby can lag behind a revocation, so every purpose
 requires a primary. The migrator consumes its own `PgConnection` and stops on
 session loss.
 

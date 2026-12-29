@@ -1,4 +1,4 @@
-use std::{fmt, net::SocketAddr, time::Duration};
+use std::{cell::Cell, fmt, future::poll_fn, net::SocketAddr, task::Poll, time::Duration};
 
 use sqlx::{
     ConnectOptions, Connection, PgConnection, PgPool, Postgres, Transaction,
@@ -6,10 +6,7 @@ use sqlx::{
     postgres::{PgArguments, PgConnectOptions, PgPoolOptions, PgSslMode},
     query::QueryScalar,
 };
-use tokio::{
-    sync::mpsc,
-    time::{Instant, timeout, timeout_at},
-};
+use tokio::time::{Instant, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
 
 pub struct Config<'a> {
@@ -97,30 +94,21 @@ impl Config<'_> {
     ) -> Result<PgPool, Error> {
         active(deadline, cancel)?;
         let target = self.prepare(owner, Some(purpose))?;
-        let (reject, mut failure) = mpsc::channel(1);
         let session = target.session;
         let pool = PgPoolOptions::new()
             .max_connections(target.limit)
             .acquire_timeout(target.connect)
             .after_connect(move |conn, _| {
                 let session = session.clone();
-                let reject = reject.clone();
                 Box::pin(async move {
                     if let Err(error) = session.verify(conn).await {
-                        let _ = reject.try_send(error);
+                        let _ = SESSION_REJECTION.try_with(|slot| slot.set(Some(error)));
                         return Err(sqlx::Error::Configuration(error.into()));
                     }
                     Ok(())
                 })
             });
-        wait(deadline, cancel, async {
-            tokio::select! {
-                biased;
-                Some(error) = failure.recv() => Err(error),
-                result = pool.connect_with(target.options) => result.map_err(classify),
-            }
-        })
-        .await
+        acquire(deadline, cancel, pool.connect_with(target.options)).await
     }
 
     pub async fn connect_migrator(
@@ -228,10 +216,7 @@ pub async fn checkout(
     deadline: Instant,
     cancel: &CancellationToken,
 ) -> Result<PoolConnection<Postgres>, Error> {
-    wait(deadline, cancel, async {
-        pool.acquire().await.map_err(classify)
-    })
-    .await
+    acquire(deadline, cancel, pool.acquire()).await
 }
 
 pub async fn check_access(
@@ -352,6 +337,31 @@ fn active(deadline: Instant, cancel: &CancellationToken) -> Result<(), Error> {
         return Err(Error::Deadline);
     }
     Ok(())
+}
+
+tokio::task_local! {
+    static SESSION_REJECTION: Cell<Option<Error>>;
+}
+
+async fn acquire<T>(
+    deadline: Instant,
+    cancel: &CancellationToken,
+    connection: impl Future<Output = sqlx::Result<T>>,
+) -> Result<T, Error> {
+    let mut connection = std::pin::pin!(connection);
+    let checked = poll_fn(|cx| {
+        let result = connection.as_mut().poll(cx);
+        match SESSION_REJECTION.with(Cell::take) {
+            Some(error) => Poll::Ready(Err(error)),
+            None => result.map_err(classify),
+        }
+    });
+    wait(
+        deadline,
+        cancel,
+        SESSION_REJECTION.scope(Cell::new(None), checked),
+    )
+    .await
 }
 
 async fn wait<T>(

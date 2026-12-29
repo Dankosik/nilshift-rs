@@ -1,0 +1,20 @@
+[server]
+listen = "0.0.0.0:8443"
+max_connections = 128
+max_in_flight = 32
+max_body_bytes = 4096
+header_timeout_ms = 1000
+request_timeout_ms = 1000
+write_timeout_ms = 500
+idle_timeout_ms = 30000
+
+[transport]
+mode = "tls"
+certificate_file = "/run/nilshift/server.pem"
+private_key_file = "/run/nilshift/key.pem"
+handshake_timeout_ms = 1000
+
+[shutdown]
+withdraw_ms = 250
+drain_ms = 2250
+cleanup_ms = 1000

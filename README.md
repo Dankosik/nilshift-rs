@@ -4,28 +4,47 @@
 
 A Rust backend foundation for developers and coding agents. The goal is to copy the source once, pick the capabilities each process needs and start with a user action.
 
-**Phase 0** explores the risky boundaries before the first platform API. This checkout contains runnable experiments and architectural decisions. The reusable platform and example services are still ahead. Keep the probes out of product builds.
+**Foundation** runs a stateless HTTP service. [Start your own service](docs/service.md) with one copy of the platform. The product owns its contract, settings, Axum routes and responses. The HTTP runner supplies startup, admission limits, health probes, diagnostics and bounded shutdown. Server TLS and OTLP export are optional.
 
-[Vision](docs/vision.md) · [Architecture](docs/architecture.md) · [Decisions](docs/decisions/README.md) · [Evidence and limitations](probes/README.md)
+Authentication, durable writes and background jobs remain [Phase 0 experiments](probes/README.md). Keep probes out of product builds. The [roadmap](docs/architecture.md#delivery-sequence) places the first stateful release after Foundation.
 
-## Start with a user action
+[Vision](docs/vision.md) · [Architecture](docs/architecture.md) · [Decisions](docs/decisions/README.md)
 
-A team admin invites a colleague. The product decides who can invite, which changes matter on a retry and when sending another email is allowed. The platform should handle authenticated HTTP, a single local commit, a durable handoff and recovery from a missing response.
+## Try the example
 
-Once a caller can safely repeat that action, try a harder change. Add an explicit request for another email. The service should only have to change its contract, permission rule, quota and delivery identity. It should keep the existing lifecycle, transaction and worker machinery.
+From the repository root on Linux or macOS, use rustup with the pinned toolchain and a native C/C++ toolchain. Start [standalone](examples/standalone) on loopback.
 
-## Run the experiments
+```sh
+cargo run --locked -p standalone -- --config examples/standalone/config/loopback.toml
+```
 
-Use rustup with the pinned toolchain, a native compiler and build tools for AWS-LC, Bash, just, jq and ShellCheck. The database suites use Docker with a disposable loopback PostgreSQL instance and OpenSSL for ephemeral passwords. Artifact inspection uses the native linker, nm and strings on macOS or Linux.
+In another terminal, try a [public calculation](examples/standalone/contracts/openapi.json). Expect `{"result":10}`. A lost reply is safe to retry because the calculation writes nothing. Stop the service with Ctrl-C.
+
+```sh
+curl -i -H 'Content-Type: application/json' -d '{"value":5}' http://127.0.0.1:8082/v1/double
+```
+
+The [integer decoder](examples/standalone/src/lib.rs) accepts `-0` and rejects decimal and exponent forms such as `-0.0` and `-0e0`. The usual serde_json number path treats `-0` as a float. Decoding through `i128` selects its integer scanner, then `i32::try_from` enforces the range in the contract.
+
+## Verify the checkout
+
+Run `just verify` for the full sequence used by the [pull request workflow](.github/workflows/verify.yml). Start with `just check` for a Docker-free edit cycle. Use Bash, just, jq, ShellCheck, Python 3.10+ with TLS 1.3, OpenSSL 3+, Make and CMake for AWS-LC, and the native linker, nm and strings. Cargo needs registry access for the first fetch. Only the last three commands below require a local Docker daemon with BuildKit and access to image and package registries.
 
 | Command | Boundary |
 | --- | --- |
-| `just check` | Formatting, Clippy, Docker-free tests including a loopback HTTP server, shell checks |
-| `just test-integration` | Database roles, migrations, competing writers, lost replies, worker death and recovery |
-| `just artifacts` | Independently built release executables, link maps, symbols and embedded SQL |
-| `just test-image` | Build the non-root producer image and run the database suite with an extra container write |
+| `just check` | Dependency boundaries (`just layers`), formatting, Clippy, workspace tests including the Phase 0 HTTP probe, shell checks |
+| `just test-process` | Real HTTP and HTTPS processes, invalid startup, saturation, signals and drain deadlines |
+| `just test-otlp` | Library tests with TLS and OTLP enabled, a local HTTPS collector, exported data, outages and bounded shutdown |
+| `just artifacts` | Locked fetch, then offline native release builds and inspection of dependency trees, link maps, symbols and strings for three probes and three service profiles |
+| `just test-integration` | Disposable PostgreSQL, roles, migrations, competing writers, lost replies, worker death and recovery |
+| `just test-image` | The database suite with an extra non-root producer write, then standalone images with loopback HTTP, TLS and TLS plus OTLP |
+| `just test-adoption` | A renamed service and the service guide's Rust example in an isolated workspace with its own lockfile, offline tests, rejected settings and live requests |
 
-The integration suite deliberately denies grants, ends a migration session and kills a blocked worker it starts. It operates on a database it creates. No existing database, identity provider, broker or email account is required.
+`just test-process` and `just test-otlp` can run concurrently in the same checkout. They share Cargo's intermediate build cache. Each test run builds its executables in separate temporary target directories so a different feature selection cannot replace a running suite's binary.
+
+`just verify` runs the database suite once through `test-image`. The suite deliberately denies grants, ends a migration session and kills a blocked worker it starts. No existing database, broker, identity provider or external collector is required.
+
+Local verification covers Apple Silicon macOS and Linux ARM64 containers. Hosted runner results are separate. Check the actual workflow run for the revision you intend to use.
 
 ## Ownership
 

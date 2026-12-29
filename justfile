@@ -1,11 +1,23 @@
 default:
     @just --list
 
-check:
+verify: check test-process test-otlp artifacts test-image test-adoption
+
+layers:
+    python3 dev/layers.py
+
+check: layers
     cargo fmt --all -- --check
-    cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+    CARGO_BUILD_WARNINGS=deny cargo clippy --locked --workspace --all-targets --all-features
     cargo test --locked --workspace
     shellcheck dev/*.sh
+
+test-process:
+    python3 -B -X dev tests/process/test_process.py
+
+test-otlp:
+    cargo test --locked -p http-api -p web -p telemetry --all-features --lib
+    python3 -B tests/process/otlp.py
 
 test-integration:
     bash dev/postgres.sh
@@ -13,6 +25,11 @@ test-integration:
 test-image:
     docker build -f dev/Dockerfile -t nilshift-rs:phase0-producer .
     bash dev/postgres.sh --image
+    python3 -B tests/process/test_image.py
+
+test-adoption:
+    bash dev/adoption.sh
 
 artifacts:
-    bash dev/artifacts.sh
+    cargo fetch --locked
+    CARGO_NET_OFFLINE=true bash dev/artifacts.sh

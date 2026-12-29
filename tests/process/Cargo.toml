@@ -1,0 +1,13 @@
+[package]
+name = "process-fixture"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+axum.workspace = true
+http-api = { path = "../../platform/assembly/http-api" }
+tokio.workspace = true

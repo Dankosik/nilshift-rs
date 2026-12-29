@@ -12,9 +12,9 @@ workspace = true
 workspace = true
 
 [dependencies]
-axum = { version = "0.8", default-features = false, features = ["json", "http1", "tokio"] }
+axum = { workspace = true, features = ["json", "http1", "tokio"] }
 jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
-openapiv3 = "2"
+openapiv3.workspace = true
 
 [dependencies.serde]
 workspace = true
@@ -24,5 +24,5 @@ workspace = true
 
 [dev-dependencies]
 aws-lc-rs = "1"
-tower = { version = "0.5", features = ["util"] }
+tower = { workspace = true, features = ["util"] }
 tokio = { workspace = true, features = ["io-util", "net"] }

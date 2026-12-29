@@ -16,6 +16,17 @@ pub enum Outcome {
 
 pub type Reply = oneshot::Receiver<Result<Outcome, Error>>;
 
+#[derive(Debug)]
+pub struct UnobservedWriteOutcome;
+
+impl std::fmt::Display for UnobservedWriteOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("unobserved write outcome")
+    }
+}
+
+impl std::error::Error for UnobservedWriteOutcome {}
+
 pub struct Commands {
     pool: PgPool,
     queue: Client,
@@ -45,7 +56,7 @@ impl Commands {
         self.active.spawn(async move {
             let result = execute(&pool, &queue, key, action, &send).await;
             match send.send(result) {
-                Err(Ok(Outcome::CommitUnknown) | Err(_)) => Err("unobserved write outcome".into()),
+                Err(Ok(Outcome::CommitUnknown) | Err(_)) => Err(UnobservedWriteOutcome.into()),
                 _ => Ok(()),
             }
         });
@@ -56,7 +67,7 @@ impl Commands {
         timeout(Duration::from_secs(15), async {
             let mut result = Ok(());
             while let Some(done) = self.active.join_next().await {
-                result = result.and(done.map_err(Error::from).and_then(|task| task));
+                result = result.and(done.map_err(Error::from).flatten());
             }
             result
         })
@@ -85,10 +96,9 @@ async fn execute(
     match timeout(Duration::from_secs(5), tx.commit()).await {
         Ok(Ok(())) => Ok(staged),
         Ok(Err(sqlx::Error::Database(ref error)))
-            if matches!(
-                error.code().as_deref(),
-                Some("23503" | "23505" | "40001" | "40P01")
-            ) =>
+            if error.is_foreign_key_violation()
+                || error.is_unique_violation()
+                || matches!(error.code().as_deref(), Some("40001" | "40P01")) =>
         {
             Ok(Outcome::RolledBack)
         }

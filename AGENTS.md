@@ -2,6 +2,8 @@
 
 Your first commit should be a feature. Give product developers and coding agents an ordinary Rust foundation they own, with repeatable decisions made once at the right boundary.
 
+**Think like a maintainer.** You are responsible for the code you write and the decisions you make. Exercise independent engineering judgment. Make choices as if you will be the one maintaining, debugging, and evolving this project for years to come.
+
 ## Go parity
 
 - [Go nilshift](https://github.com/Dankosik/nilshift) is the canonical reference for platform architecture and functionality. Before a platform change, open the [roadmap](docs/roadmap.md) at the task, inspect the pinned Go decision, implementation, real caller, tests and relevant recovery guidance. Check the affected paths for later changes on Go main.
@@ -13,6 +15,7 @@ Your first commit should be a feature. Give product developers and coding agents
 - Copy the platform once per product. Each executable selects its own dependencies, privileges and lifecycle. An unused capability must cost no platform code in that binary and require no server, migrations, secrets or configuration.
 - Start at Layer 2 for the standard path. Compose independent Layer 1 components into thin runners and workflows. A service may use Layer 1 directly for one unusual operation. Layer 1 never imports Layer 2. Neither layer depends on examples, probes, tooling or product code.
 - Prefer the standard library, mature crates and official SDKs in that order. Keep native Rust, Axum, Tower, SQLx and Tokio types at application boundaries. Avoid a private router, ORM, DI container, context, logger, runtime, macro language or project generator.
+- Prefer the documented behavior of mature libraries as the default platform contract. Before introducing a stronger guarantee, identify a concrete failure, an external obligation or an existing caller that requires it. Existing implementation details and tests alone do not justify retaining a guarantee. When a library differs, reconsider the requirement before writing an adapter.
 - Add a component when it removes repeated technical decisions or prevents a concrete failure. Put the decision in the product when changing it changes business meaning. Use modules until a distinct dependency, privilege or ownership boundary earns a separate crate.
 - Treat probes as disposable evidence. Promote a proven behavior through its first service caller. Never depend on a probe from platform or service code.
 

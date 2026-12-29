@@ -1,0 +1,21 @@
+[package]
+name = "http-api"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+otlp = ["telemetry/otlp"]
+tls = ["dep:tls", "web/tls"]
+
+[dependencies]
+axum.workspace = true
+config = { path = "../../bricks/config" }
+serde.workspace = true
+telemetry = { path = "../../bricks/telemetry" }
+tls = { path = "../../bricks/tls", optional = true }
+tokio = { workspace = true, features = ["net", "signal"] }
+web = { path = "../../bricks/web" }

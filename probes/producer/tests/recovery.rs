@@ -2,11 +2,10 @@
 
 use probe_db::Error;
 use probe_job::Action;
-use probe_producer::{Commands, Outcome};
+use probe_producer::{Commands, Outcome, UnobservedWriteOutcome};
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use std::time::Duration;
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::oneshot,
     task::JoinHandle,
@@ -93,8 +92,7 @@ async fn disconnected_caller_does_not_cancel_commit_or_escape_drain() -> Result<
     let reply = commands.submit(102, Action::Confirm)?;
     wait_for(&pool, COMMIT_BLOCKED, 102).await?;
     drop(reply);
-    let drain = commands.drain();
-    tokio::pin!(drain);
+    let mut drain = std::pin::pin!(commands.drain());
     assert!(
         std::future::poll_fn(|cx| std::task::Poll::Ready(drain.as_mut().poll(cx)))
             .await
@@ -148,7 +146,7 @@ impl Gate {
         let upstream = options.get_port();
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
         let port = listener.local_addr()?.port();
-        let (pause, mut request) = oneshot::channel();
+        let (pause, request) = oneshot::channel();
         let (ack, paused) = oneshot::channel();
         let (resume, release) = oneshot::channel();
         let task = tokio::spawn(async move {
@@ -157,26 +155,20 @@ impl Gate {
             let (mut from_client, mut to_client) = client.split();
             let (mut from_server, mut to_server) = server.split();
             let downstream = async {
-                let mut buf = [0; 8192];
-                loop {
-                    tokio::select! {
-                        _=&mut request => break,
-                        read=from_server.read(&mut buf) => {
-                            let n=read?;
-                            if n==0 {return Ok(());}
-                            to_client.write_all(&buf[..n]).await?;
-                        }
-                    }
+                let mut copy = std::pin::pin!(tokio::io::copy(&mut from_server, &mut to_client));
+                tokio::select! {
+                    _ = request => {}
+                    result = &mut copy => return result.map(|_| ()),
                 }
                 let _ = ack.send(());
                 if release.await.is_ok() {
-                    tokio::io::copy(&mut from_server, &mut to_client).await?;
+                    copy.await?;
                 }
                 Ok(())
             };
             tokio::select! {
-                sent=tokio::io::copy(&mut from_client,&mut to_server)=>sent.map(|_|()),
-                result=downstream=>result,
+                sent = tokio::io::copy(&mut from_client, &mut to_server) => sent.map(|_| ()),
+                result = downstream => result,
             }
         });
         let pool = PgPoolOptions::new()
@@ -207,22 +199,34 @@ impl Gate {
 
 #[tokio::test]
 async fn missing_commit_reply_is_unknown_and_same_key_recovers_once() -> Result<(), Error> {
-    lose_ack(103, false).await
+    lose_ack(103, AckLoss::ConnectionClosed).await
 }
 
 #[tokio::test]
 async fn lost_ack_after_disconnect_reaches_supervisor() -> Result<(), Error> {
-    lose_ack(106, true).await
+    lose_ack(106, AckLoss::CallerGone).await
 }
 
-async fn lose_ack(key: i64, disconnect: bool) -> Result<(), Error> {
+#[tokio::test]
+async fn commit_timeout_after_visibility_is_unknown_and_same_key_recovers_once() -> Result<(), Error>
+{
+    lose_ack(107, AckLoss::Deadline).await
+}
+
+enum AckLoss {
+    ConnectionClosed,
+    CallerGone,
+    Deadline,
+}
+
+async fn lose_ack(key: i64, loss: AckLoss) -> Result<(), Error> {
     let db = connect().await?;
     let held = lock(&db, key).await?;
     let gate = Gate::open().await?;
     let mut commands = Commands::new(gate.pool.clone())?;
     let reply = commands.submit(key, Action::Confirm)?;
     wait_for(&db, COMMIT_BLOCKED, key).await?;
-    let reply = if disconnect {
+    let reply = if matches!(loss, AckLoss::CallerGone) {
         drop(reply);
         None
     } else {
@@ -239,18 +243,26 @@ async fn lose_ack(key: i64, disconnect: bool) -> Result<(), Error> {
     .await?;
     let (id, jobs) = row(&db, key).await?;
     assert_eq!(jobs, 1);
-    drop(gate.resume);
-    gate.task.await??;
+    let mut pause = Some(gate.resume);
+    if !matches!(loss, AckLoss::Deadline) {
+        drop(pause.take());
+    }
 
     if let Some(reply) = reply {
-        assert_eq!(reply.await??, Outcome::CommitUnknown);
+        let outcome = timeout(Duration::from_secs(8), reply).await???;
+        assert_eq!(outcome, Outcome::CommitUnknown);
         commands.drain().await?;
     } else {
-        assert_eq!(
-            commands.drain().await.unwrap_err().to_string(),
-            "unobserved write outcome"
+        assert!(
+            commands
+                .drain()
+                .await
+                .unwrap_err()
+                .is::<UnobservedWriteOutcome>()
         );
     }
+    drop(pause);
+    gate.task.await??;
     gate.pool.close().await;
     let mut retry = Commands::new(db.clone())?;
     let result = retry.submit(key, Action::Confirm)?;
@@ -261,6 +273,34 @@ async fn lose_ack(key: i64, disconnect: bool) -> Result<(), Error> {
     Ok(())
 }
 
+async fn wait_for_open_transaction(observer: &PgPool, pid: i32) -> Result<(), Error> {
+    wait_for(
+        observer,
+        "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE pid::bigint=$1
+        AND state='idle in transaction' AND query LIKE 'BEGIN%')",
+        i64::from(pid),
+    )
+    .await
+}
+
+async fn assert_clean_checkout(
+    observer: &PgPool,
+    pool: &PgPool,
+    expected_pid: i32,
+) -> Result<(), Error> {
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(pool)
+        .await?;
+    assert_eq!(pid, expected_pid);
+    wait_for(
+        observer,
+        "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE pid::bigint=$1
+        AND state='idle' AND xact_start IS NULL)",
+        i64::from(pid),
+    )
+    .await
+}
+
 #[tokio::test]
 async fn dropping_sqlx_begin_does_not_leak_a_transaction() -> Result<(), Error> {
     let db = connect().await?;
@@ -269,21 +309,11 @@ async fn dropping_sqlx_begin_does_not_leak_a_transaction() -> Result<(), Error> 
     gate.paused.await?;
     let pool = gate.pool.clone();
     let begin = tokio::spawn(async move { pool.begin().await });
-    wait_for(
-        &db,
-        "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE pid::bigint=$1
-        AND state='idle in transaction' AND query LIKE 'BEGIN%')",
-        i64::from(gate.pid),
-    )
-    .await?;
+    wait_for_open_transaction(&db, gate.pid).await?;
     begin.abort();
     assert!(begin.await.unwrap_err().is_cancelled());
     gate.resume.send(()).unwrap();
-    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-        .fetch_one(&gate.pool)
-        .await?;
-    assert_eq!(pid, gate.pid);
-    wait_for(&db,"SELECT EXISTS(SELECT FROM pg_stat_activity WHERE pid::bigint=$1 AND state='idle' AND xact_start IS NULL)",i64::from(pid)).await?;
+    assert_clean_checkout(&db, &gate.pool, gate.pid).await?;
     gate.pool.close().await;
     gate.task.await??;
     db.close().await;
@@ -299,21 +329,11 @@ async fn cancelled_wait_during_begin_returns_clean_connection() -> Result<(), Er
     gate.paused.await?;
     let reply = commands.submit(104, Action::Confirm)?;
 
-    wait_for(
-        &db,
-        "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE pid::bigint=$1
-        AND state='idle in transaction' AND query LIKE 'BEGIN%')",
-        i64::from(gate.pid),
-    )
-    .await?;
+    wait_for_open_transaction(&db, gate.pid).await?;
     drop(reply);
     gate.resume.send(()).unwrap();
     commands.drain().await?;
-    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-        .fetch_one(&gate.pool)
-        .await?;
-    assert_eq!(pid, gate.pid);
-    wait_for(&db,"SELECT EXISTS(SELECT FROM pg_stat_activity WHERE pid::bigint=$1 AND state='idle' AND xact_start IS NULL)",i64::from(pid)).await?;
+    assert_clean_checkout(&db, &gate.pool, gate.pid).await?;
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM commands WHERE request_key=104")
             .fetch_one(&db)

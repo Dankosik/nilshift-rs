@@ -1,0 +1,64 @@
+# PostgreSQL sessions
+
+Use one native SQLx pool per process, role and purpose. A service supplies its
+owner name, address, database, login, validated password and roots, pool size
+and operating limits. Prepare the password with `config::read_secret` and the
+trust bundle with `tls::load_roots` before connecting. The database must match
+the owner. Keep `PG*` variables out of the environment.
+
+| Entry point | Login suffix | Required primary |
+| --- | --- | --- |
+| `Config::open_pool` with `Purpose::Application` | `_app` | Writable |
+| `Purpose::AuthoritativeRead` | `_app` | May be read-only |
+| `Purpose::Worker` | `_worker` | Writable |
+| `Purpose::Webhook` | `_webhook` | Writable |
+| `Config::connect_migrator` | `_migrator` | Writable, one direct connection |
+
+Pool opening exercises a session. Every new backend passes [the session
+check](src/session.sql) before use, including a replacement after a disconnect.
+A failed initial check stops startup. SQLx retries a rejected replacement up to
+the pool acquire limit. A standby can lag behind a revocation, so every purpose
+requires a primary. The migrator consumes its own `PgConnection` and stops on
+session loss.
+
+## Trust boundary
+
+This version accepts **isolated loopback only**. SQLx 0.9.1 verifies TLS with
+`VerifyFull` and the supplied PEM. Its AWS-LC feature also loads public WebPKI
+roots. A [PostgreSQL 18 session](https://www.postgresql.org/docs/18/functions-info.html)
+must report TLS and `scram-sha-256` for exactly the requested identity. SQLx
+can answer a password challenge over TLS before that check runs. Remote use
+requires exclusive configured roots and SCRAM enforcement before sending a
+password. Keep native connection options and raw SQLx errors out of logs.
+
+## Operation and cleanup
+
+Pass one absolute Tokio deadline and a cancellation token through checkout,
+access checks, transaction start and release. A zero timeout setting selects
+the defaults below. Values are milliseconds.
+
+| Operation | Connect or acquire | Lock | Statement | Idle in transaction |
+| --- | ---: | ---: | ---: | ---: |
+| Runtime | 500 | 75 | 250 | 2000 |
+| `WriteTimeouts::begin` | Already checked out | 650 | 750 | Inherited |
+| Migration | 500 | 25 | 5000 | Server setting |
+
+The session check has a 250 ms budget. Call `check_access` with the required
+operation and a bound SQLx boolean query for its current grants. This uses the
+working pool. A service still owns its schema checks, projection, permissions
+and response to failures after readiness. Keep structural checks at startup.
+
+`checkout` returns the native pooled connection. Borrow it for one Read
+Committed write transaction. The caller owns commit, rollback and recovery
+of an unknown outcome. Never race commit with request cancellation. Use
+`release` for a reusable session. It waits for SQLx to complete the return,
+including any pending rollback. A cancelled return can discard the connection.
+Discard an uncertain session explicitly. A release result cannot settle the
+write. Drain users before calling `close` under a separate cleanup deadline.
+
+## Verification
+
+`just test-storage` runs the public integration tests
+on a disposable PostgreSQL 18.7 container with generated credentials and TLS,
+then restarts it as a standby and promotes it. The fixture changes grants and
+authentication settings. Never point it at a shared database.

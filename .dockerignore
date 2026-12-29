@@ -10,6 +10,7 @@
 !probes/http/openapi.json
 !platform/bricks/*/Cargo.toml
 !platform/bricks/*/src/**/*.rs
+!platform/bricks/postgres/src/*.sql
 !platform/assembly/*/Cargo.toml
 !platform/assembly/*/src/**/*.rs
 !examples/*/Cargo.toml

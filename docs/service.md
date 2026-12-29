@@ -8,7 +8,7 @@ In an empty directory take the following from one revision. Skip this step if yo
 
 - Copy all of `platform/`, including its tests, and `docs/service.md`. Retain the copyright and permission notice in `LICENSE` with copies and distributions. Check third-party notices for the dependencies you ship.
 - Copy `rust-toolchain.toml`, `dev/Dockerfile` and `.dockerignore`. For native builds use rustup on Linux or macOS with a C/C++ toolchain, Make and CMake for AWS-LC.
-- Start the root `Cargo.toml` from the same revision. Keep resolver 3, workspace package defaults, dependency versions, feature settings and lints. Remove the probe-only `sqlx` and `riverqueue` declarations. Keep `openapiv3` only if your contract tests use it. Replace `members` with `["platform/bricks/*", "platform/assembly/*"]`. Add `"services/*"` when the first package exists.
+- Start the root `Cargo.toml` from the same revision. Keep resolver 3, workspace package defaults, dependency versions, feature settings and lints. Remove the probe-only `riverqueue` declaration. Keep `sqlx` for the storage bricks. A stateless service omits those bricks from its own dependencies. Keep `openapiv3` only if your contract tests use it. Replace `members` with `["platform/bricks/*", "platform/assembly/*"]`. Add `"services/*"` when the first package exists.
 
 Leave upstream history, examples, probes, verification tools, test packages, Cargo.lock and build outputs behind. The product owns one lockfile and the evolution of its copy.
 

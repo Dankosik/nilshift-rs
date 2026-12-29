@@ -1,0 +1,12 @@
+REVOKE ALL ON DATABASE ledger FROM PUBLIC;
+GRANT CONNECT ON DATABASE ledger TO ledger_app, ledger_worker, ledger_webhook, ledger_migrator;
+REVOKE ALL ON SCHEMA public FROM PUBLIC;
+CREATE SCHEMA app;
+CREATE SCHEMA migrations;
+GRANT USAGE ON SCHEMA app TO ledger_app, ledger_worker, ledger_webhook;
+GRANT USAGE, CREATE ON SCHEMA app, migrations TO ledger_migrator;
+ALTER ROLE ledger_app IN DATABASE ledger SET search_path = app, pg_temp;
+ALTER ROLE ledger_worker IN DATABASE ledger SET search_path = app, pg_temp;
+ALTER ROLE ledger_webhook IN DATABASE ledger SET search_path = app, pg_temp;
+ALTER ROLE ledger_migrator IN DATABASE ledger SET search_path = app, pg_temp;
+ALTER DEFAULT PRIVILEGES FOR ROLE ledger_migrator REVOKE EXECUTE ON ROUTINES FROM PUBLIC;

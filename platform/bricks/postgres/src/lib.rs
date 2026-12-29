@@ -1,0 +1,388 @@
+use std::{fmt, net::SocketAddr, time::Duration};
+
+use sqlx::{
+    ConnectOptions, Connection, PgConnection, PgPool, Postgres, Transaction,
+    pool::PoolConnection,
+    postgres::{PgArguments, PgConnectOptions, PgPoolOptions, PgSslMode},
+    query::QueryScalar,
+};
+use tokio::{
+    sync::mpsc,
+    time::{Instant, timeout, timeout_at},
+};
+use tokio_util::sync::CancellationToken;
+
+pub struct Config<'a> {
+    pub address: SocketAddr,
+    pub database: &'a str,
+    pub user: &'a str,
+    pub password: config::Secret,
+    pub roots: tls::Roots,
+    pub max_connections: u32,
+    pub timeouts: Timeouts,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Timeouts {
+    pub connect_ms: u32,
+    pub lock_ms: u32,
+    pub statement_ms: u32,
+    pub idle_in_transaction_ms: u32,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct WriteTimeouts {
+    pub lock_ms: u32,
+    pub statement_ms: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Purpose {
+    Application,
+    AuthoritativeRead,
+    Worker,
+    Webhook,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Access {
+    Read,
+    Write,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum Error {
+    Config(&'static str),
+    Cancelled,
+    Deadline,
+    AcquireTimeout,
+    Timeout,
+    Trust,
+    Authentication,
+    Target,
+    Unavailable,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.write_str(match self {
+            Self::Config(field) => {
+                return write!(
+                    out,
+                    "configuration_invalid component=postgres field={field}"
+                );
+            }
+            Self::Cancelled => "postgres_cancelled",
+            Self::Deadline => "postgres_deadline",
+            Self::AcquireTimeout => "postgres_acquire_timeout",
+            Self::Timeout => "postgres_timeout",
+            Self::Trust => "postgres_trust_failed",
+            Self::Authentication => "postgres_authentication_failed",
+            Self::Target => "postgres_target",
+            Self::Unavailable => "postgres_unavailable",
+        })
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl Config<'_> {
+    pub async fn open_pool(
+        self,
+        owner: &str,
+        purpose: Purpose,
+        deadline: Instant,
+        cancel: &CancellationToken,
+    ) -> Result<PgPool, Error> {
+        active(deadline, cancel)?;
+        let target = self.prepare(owner, Some(purpose))?;
+        let (reject, mut failure) = mpsc::channel(1);
+        let session = target.session;
+        let pool = PgPoolOptions::new()
+            .max_connections(target.limit)
+            .acquire_timeout(target.connect)
+            .after_connect(move |conn, _| {
+                let session = session.clone();
+                let reject = reject.clone();
+                Box::pin(async move {
+                    if let Err(error) = session.verify(conn).await {
+                        let _ = reject.try_send(error);
+                        return Err(sqlx::Error::Configuration(error.into()));
+                    }
+                    Ok(())
+                })
+            });
+        wait(deadline, cancel, async {
+            tokio::select! {
+                biased;
+                Some(error) = failure.recv() => Err(error),
+                result = pool.connect_with(target.options) => result.map_err(classify),
+            }
+        })
+        .await
+    }
+
+    pub async fn connect_migrator(
+        self,
+        owner: &str,
+        deadline: Instant,
+        cancel: &CancellationToken,
+    ) -> Result<PgConnection, Error> {
+        active(deadline, cancel)?;
+        let target = self.prepare(owner, None)?;
+        wait(deadline, cancel, async {
+            let mut connection = timeout(target.connect, target.options.connect())
+                .await
+                .map_err(|_| Error::Timeout)?
+                .map_err(classify)?;
+            target.session.verify(&mut connection).await?;
+            Ok(connection)
+        })
+        .await
+    }
+
+    fn prepare(self, owner: &str, purpose: Option<Purpose>) -> Result<Target, Error> {
+        if !owner.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+            || owner.len() > 31
+            || !owner
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        {
+            return Err(Error::Config("owner"));
+        }
+        if self.database != owner {
+            return Err(Error::Config("database"));
+        }
+        let role = match purpose {
+            Some(Purpose::Application | Purpose::AuthoritativeRead) => "app",
+            Some(Purpose::Worker) => "worker",
+            Some(Purpose::Webhook) => "webhook",
+            None => "migrator",
+        };
+        let login = format!("{owner}_{role}");
+        if self.user != login {
+            return Err(Error::Config("user"));
+        }
+        if !self.address.ip().is_loopback() || self.address.port() == 0 {
+            return Err(Error::Config("address"));
+        }
+        if std::env::vars_os().any(|(key, _)| key.as_encoded_bytes().starts_with(b"PG")) {
+            return Err(Error::Config("environment"));
+        }
+        let migration = purpose.is_none();
+        if !(1..(1 << 18)).contains(&self.max_connections)
+            || (migration && self.max_connections != 1)
+        {
+            return Err(Error::Config("max_connections"));
+        }
+        let t = self.timeouts;
+        let connect = millis("connect_ms", t.connect_ms, 500, 60_000)?;
+        let lock = millis(
+            "lock_ms",
+            t.lock_ms,
+            if migration { 25 } else { 75 },
+            60_000,
+        )?;
+        let statement = millis(
+            "statement_ms",
+            t.statement_ms,
+            if migration { 5000 } else { 250 },
+            300_000,
+        )?;
+        let idle = millis(
+            "idle_in_transaction_ms",
+            t.idle_in_transaction_ms,
+            2000,
+            300_000,
+        )?;
+        let mut options = PgConnectOptions::new_without_pgpass()
+            .host(&self.address.ip().to_string())
+            .port(self.address.port())
+            .database(owner)
+            .username(&login)
+            .password(self.password.expose())
+            .ssl_mode(PgSslMode::VerifyFull)
+            .ssl_root_cert_from_pem(self.roots.into_pem())
+            .disable_statement_logging()
+            .options([("lock_timeout", lock), ("statement_timeout", statement)]);
+        if !migration || t.idle_in_transaction_ms != 0 {
+            options = options.options([("idle_in_transaction_session_timeout", idle)]);
+        }
+        Ok(Target {
+            options,
+            connect: Duration::from_millis(connect.into()),
+            limit: self.max_connections,
+            session: Session {
+                database: owner.into(),
+                login,
+                migration,
+                allow_read_only: matches!(purpose, Some(Purpose::AuthoritativeRead)),
+            },
+        })
+    }
+}
+
+pub async fn checkout(
+    pool: &PgPool,
+    deadline: Instant,
+    cancel: &CancellationToken,
+) -> Result<PoolConnection<Postgres>, Error> {
+    wait(deadline, cancel, async {
+        pool.acquire().await.map_err(classify)
+    })
+    .await
+}
+
+pub async fn check_access(
+    pool: &PgPool,
+    access: Access,
+    predicate: QueryScalar<'_, Postgres, bool, PgArguments>,
+    deadline: Instant,
+    cancel: &CancellationToken,
+) -> Result<(), Error> {
+    let mut conn = checkout(pool, deadline, cancel).await?;
+    let result = wait(deadline, cancel, async {
+        let primary: bool = sqlx::query_scalar(
+            "SELECT NOT pg_is_in_recovery() AND ($1 OR NOT current_setting('transaction_read_only')::boolean)"
+        )
+        .bind(matches!(access, Access::Read))
+        .fetch_one(&mut *conn)
+        .await.map_err(classify)?;
+        if !primary {
+            return Err(Error::Target);
+        }
+        active(deadline, cancel)?;
+        let allowed = predicate.fetch_one(&mut *conn).await.map_err(classify)?;
+        allowed.then_some(()).ok_or(Error::Target)
+    }).await;
+    release(conn, deadline, cancel).await?;
+    result
+}
+
+impl WriteTimeouts {
+    pub async fn begin<'c>(
+        self,
+        conn: &'c mut PgConnection,
+        deadline: Instant,
+        cancel: &CancellationToken,
+    ) -> Result<Transaction<'c, Postgres>, Error> {
+        wait(deadline, cancel, async {
+            let lock = millis("write_lock_ms", self.lock_ms, 650, 60_000)?;
+            let statement = millis("write_statement_ms", self.statement_ms, 750, 300_000)?;
+            let mut tx = conn.begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+                .await.map_err(classify)?;
+            active(deadline, cancel)?;
+            let writable: bool = sqlx::query_scalar(
+                "SELECT NOT pg_is_in_recovery() AND NOT current_setting('transaction_read_only')::boolean,
+                    set_config('lock_timeout', $1, true), set_config('statement_timeout', $2, true)"
+            )
+            .bind(lock.to_string())
+            .bind(statement.to_string())
+            .fetch_one(&mut *tx)
+            .await.map_err(classify)?;
+            writable.then_some(tx).ok_or(Error::Target)
+        }).await
+    }
+}
+
+pub async fn release(
+    mut conn: PoolConnection<Postgres>,
+    deadline: Instant,
+    cancel: &CancellationToken,
+) -> Result<(), Error> {
+    let returning = conn.return_to_pool();
+    wait(deadline, cancel, async {
+        returning.await;
+        Ok(())
+    })
+    .await
+}
+
+pub async fn close(pool: &PgPool, deadline: Instant) -> Result<(), Error> {
+    timeout_at(deadline, pool.close())
+        .await
+        .map_err(|_| Error::Deadline)
+}
+
+struct Target {
+    options: PgConnectOptions,
+    connect: Duration,
+    limit: u32,
+    session: Session,
+}
+
+#[derive(Clone)]
+struct Session {
+    database: String,
+    login: String,
+    migration: bool,
+    allow_read_only: bool,
+}
+
+impl Session {
+    async fn verify(&self, conn: &mut PgConnection) -> Result<(), Error> {
+        let check = sqlx::query_scalar::<_, bool>(include_str!("session.sql"))
+            .bind(&self.database)
+            .bind(&self.login)
+            .bind(self.migration)
+            .bind(self.allow_read_only)
+            .fetch_one(conn);
+        let valid = timeout(Duration::from_millis(250), check)
+            .await
+            .map_err(|_| Error::Timeout)?
+            .map_err(classify)?;
+        valid.then_some(()).ok_or(Error::Target)
+    }
+}
+
+fn millis(field: &'static str, value: u32, default: u32, max: u32) -> Result<u32, Error> {
+    match value {
+        0 => Ok(default),
+        v if v <= max => Ok(v),
+        _ => Err(Error::Config(field)),
+    }
+}
+
+fn active(deadline: Instant, cancel: &CancellationToken) -> Result<(), Error> {
+    if cancel.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    if Instant::now() >= deadline {
+        return Err(Error::Deadline);
+    }
+    Ok(())
+}
+
+async fn wait<T>(
+    deadline: Instant,
+    cancel: &CancellationToken,
+    work: impl Future<Output = Result<T, Error>>,
+) -> Result<T, Error> {
+    active(deadline, cancel)?;
+    let result = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(Error::Cancelled),
+        result = timeout_at(deadline, work) => result.unwrap_or(Err(Error::Deadline)),
+    };
+    active(deadline, cancel)?;
+    result
+}
+
+fn classify(error: sqlx::Error) -> Error {
+    match error {
+        sqlx::Error::PoolTimedOut => Error::AcquireTimeout,
+        sqlx::Error::Tls(_) => Error::Trust,
+        sqlx::Error::Io(e) if e.kind() == std::io::ErrorKind::InvalidData => Error::Trust,
+        sqlx::Error::Database(e) => match e.code().as_deref() {
+            Some("28P01" | "28000") => Error::Authentication,
+            Some("57014") => Error::Timeout,
+            Some(
+                "42501" | "25006" | "42P10" | "42703" | "42704" | "42883" | "42P01" | "3F000"
+                | "42804",
+            ) => Error::Target,
+            _ => Error::Unavailable,
+        },
+        _ => Error::Unavailable,
+    }
+}

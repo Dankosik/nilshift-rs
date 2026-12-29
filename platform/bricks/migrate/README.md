@@ -64,4 +64,4 @@ session. Protect both histories and backups together. If every trace of the
 installation is erased, local checks cannot distinguish it from a new database.
 
 Run `cargo test --locked -p migrate --test plan` for offline checks and
-`just test-integration` for the disposable PostgreSQL fixture.
+`just test-storage` for the disposable PostgreSQL fixture.

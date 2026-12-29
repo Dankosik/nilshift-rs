@@ -1589,8 +1589,15 @@ name = "process-fixture"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "config",
  "http-api",
+ "migrate",
+ "postgres",
+ "proc",
+ "serde",
+ "tls",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]

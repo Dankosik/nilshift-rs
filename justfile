@@ -19,10 +19,13 @@ test-otlp:
     cargo test --locked -p http-api -p web -p telemetry --all-features --lib
     python3 -B tests/process/otlp.py
 
-test-integration:
+test-storage:
+    bash dev/storage.sh
+
+test-integration: test-storage
     bash dev/postgres.sh
 
-test-image:
+test-image: test-storage
     docker build -f dev/Dockerfile -t nilshift-rs:phase0-producer .
     bash dev/postgres.sh --image
     python3 -B tests/process/test_image.py

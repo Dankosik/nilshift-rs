@@ -67,9 +67,9 @@ for profile in minimal tls otlp; do
     grep -E "http-api v.* features=$features$" "$file.tree"
     grep -q http_api "$file.symbols"
     grep -q '/v1/double' "$file.strings"
-    reject ' (sqlx|riverqueue|jsonwebtoken|async-nats|rdkafka|lapin|probe-|process-fixture)|/probes/' "$file.tree"
+    reject ' ((postgres|migrate|proc) v|sqlx|riverqueue|jsonwebtoken|async-nats|rdkafka|lapin|probe-|process-fixture)|/probes/' "$file.tree"
     reject 'sqlx|riverqueue|jsonwebtoken|async_nats|rdkafka|lapin|PostgresMigrator|process_fixture' "$file.symbols"
-    reject 'CREATE TABLE (commands|.*river_job\()' "$file.strings"
+    reject 'CREATE TABLE (commands|.*river_job\(|migrations\.applied_versions)|migrations\._sqlx_migrations' "$file.strings"
 
     if [[ "$profile" == minimal ]]; then
         reject ' (tls |rustls|tokio-rustls|x509-parser|aws-lc-|ring )' "$file.tree"

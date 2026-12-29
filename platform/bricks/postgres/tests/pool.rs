@@ -12,11 +12,13 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 fn files() -> PathBuf {
-    env::var_os("POOL_FILES").expect("use tests/run.sh").into()
+    env::var_os("POOL_FILES")
+        .expect("use just test-storage")
+        .into()
 }
 
 fn config(user: &str) -> Config<'_> {
-    let port = env::var("POOL_PORT").expect("use tests/run.sh");
+    let port = env::var("POOL_PORT").expect("use just test-storage");
     Config {
         address: format!("127.0.0.1:{port}").parse().unwrap(),
         database: "ledger",

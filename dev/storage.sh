@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-cd "$(dirname "$0")/../../../.."
+cd "$(dirname "$0")/.."
 umask 077
 export POOL_FILES POOL_PORT
 POOL_FILES="$(mktemp -d)"
@@ -42,6 +42,13 @@ wait_for_db() {
     done
     POOL_PORT="$(docker port "$db" 5432/tcp | cut -d: -f2)"
 }
+run_storage_tests() {
+    local package=$1 suite=$2
+    shift 2
+    cargo test --locked -p "$package" --features integration --test "$suite" -- "$@" | tee "$POOL_FILES/results"
+    grep -Eq '^test result: ok\. [1-9][0-9]* passed' "$POOL_FILES/results"
+}
+
 wait_for_db
 docker exec "$db" cat /tmp/ca.pem > "$POOL_FILES/ca.pem"
 docker exec "$db" cat /tmp/unrelated.pem > "$POOL_FILES/unrelated.pem"
@@ -51,7 +58,24 @@ docker exec "$db" cat /tmp/unrelated.pem > "$POOL_FILES/unrelated.pem"
     done
     cat platform/bricks/postgres/tests/roles.sql
 } | docker exec -i "$db" psql -X -qAt -U postgres -d ledger -v ON_ERROR_STOP=1
-cargo test --locked -p postgres --features integration --test pool -- --skip standby --test-threads=1
+run_storage_tests process-fixture storage
+
+release_password="$(openssl rand -hex 24)"
+docker exec -i "$db" psql -X -qAt -U postgres -d postgres -v ON_ERROR_STOP=1 <<SQL
+CREATE DATABASE migrate;
+REVOKE ALL ON DATABASE migrate FROM PUBLIC;
+CREATE ROLE migrate_migrator LOGIN PASSWORD '$release_password';
+GRANT CONNECT ON DATABASE migrate TO migrate_migrator;
+ALTER ROLE migrate_migrator IN DATABASE migrate SET search_path = app, pg_temp;
+\connect migrate
+CREATE SCHEMA app;
+CREATE SCHEMA migrations;
+GRANT USAGE, CREATE ON SCHEMA app, migrations TO migrate_migrator;
+SQL
+MIGRATE_PORT="$POOL_PORT" MIGRATE_PASSWORD="$release_password" \
+    run_storage_tests migrate session --test-threads=1
+
+run_storage_tests postgres pool --skip standby --test-threads=1
 docker exec -u postgres "$db" sh -ec '
     cd "$PGDATA"
     touch standby.signal
@@ -59,4 +83,4 @@ docker exec -u postgres "$db" sh -ec '
 '
 docker restart "$db" >/dev/null
 wait_for_db
-cargo test --locked -p postgres --features integration --test pool -- --exact standby
+run_storage_tests postgres pool --exact standby

@@ -7,7 +7,7 @@ use std::{
 
 use serde::{Deserialize, Deserializer, de::DeserializeOwned};
 
-use crate::{Error, decode_section, load_document};
+use crate::{Error, decode_section, parse_document, read_document, settings::Setting};
 
 const CONFIG_BYTES: usize = 64 * 1024;
 const PRODUCT_FIELD: &str = "product";
@@ -120,7 +120,6 @@ struct Document {
     transport: toml::Table,
     shutdown: toml::Table,
     telemetry: Option<toml::Table>,
-    product: Option<toml::Table>,
 }
 
 #[derive(Deserialize)]
@@ -131,15 +130,23 @@ struct Telemetry {
 
 fn load_config<P>(
     path: &Path,
-    decode_product: impl FnOnce(Option<toml::Table>) -> Result<P, Error>,
+    decode_product: impl FnOnce(Option<Setting<'_>>) -> Result<P, Error>,
 ) -> Result<Config<P>, Error> {
+    let input = read_document(path, CONFIG_BYTES)?;
+    let mut document = parse_document(&input)?;
+    let product_table = document.get_mut().remove(PRODUCT_FIELD);
+    if product_table
+        .as_ref()
+        .is_some_and(|value| !value.get_ref().is_table())
+    {
+        return Err(Error::invalid("document"));
+    }
     let Document {
         server,
         transport,
         shutdown,
         telemetry,
-        product: product_table,
-    } = load_document(path, CONFIG_BYTES)?;
+    } = decode_section(toml::de::Deserializer::from(document), "document")?;
     let otlp = match telemetry {
         Some(table) => {
             let Telemetry { otlp } = decode_section(table, "telemetry")?;
@@ -152,7 +159,7 @@ fn load_config<P>(
         transport: decode_section(transport, Transport::SECTION_FIELD)?,
         shutdown: decode_section(shutdown, SHUTDOWN_FIELD)?,
         otlp,
-        product: decode_product(product_table)?,
+        product: decode_product(product_table.map(Setting))?,
     };
     config.validate()?;
     Ok(config)

@@ -9,7 +9,9 @@ password_file = "/run/service/password"
 
 See the [one-shot process test](../tls/tests/command.rs) for the call sequence. Validate the settings and load all local material before connecting or starting work. Keep cross-field rules in the component that knows them. Return `config::Error::invalid("database.address")` with a fixed field name for a semantic error.
 
-The non-HTTP loader accepts a nonempty UTF-8 TOML document up to 1 MiB. TOML rejects duplicate keys. The loader rejects fields ignored by Serde. Use `#[serde(deny_unknown_fields)]` on each closed type and require exact field names. A map, alias, flattened field or custom decoder can deliberately accept additional input. The executable owns that choice.
+The non-HTTP loader accepts a nonempty UTF-8 TOML document up to 1 MiB. TOML rejects duplicate keys. The loader rejects fields ignored by Serde. Use `#[serde(deny_unknown_fields)]` on each closed type and require exact field names.
+
+Use named TOML tables for nested structs in command and HTTP product settings. Serde normally accepts positional arrays for structs, which can silently bind credentials by field order. The loader checks the requested shape at each table and array element. Lists and fixed arrays still work. Represent simple enum choices as strings and externally tagged variants with named fields as tables. Maps, aliases, flattened fields, buffered enum representations and custom decoders define their own accepted inputs. The executable owns those choices.
 
 The HTTP runner still uses `config::load` or `config::load_with_product`. Its 64 KiB document requires the server, transport and shutdown tables. Only the second form accepts and requires a product table. Selecting `config` alone adds no TLS implementation.
 

@@ -72,6 +72,7 @@ fn settings_reject_duplicates_and_ignored_fields_even_in_nested_structs() {
     for invalid in [
         "".to_owned(),
         "# private".to_owned(),
+        "database = ['private']".to_owned(),
         valid.replace("database", "Database"),
         valid.replace("password_file", "paſſword_file"),
         format!("{valid}\nPassword_file = 'private'"),
@@ -80,6 +81,71 @@ fn settings_reject_duplicates_and_ignored_fields_even_in_nested_structs() {
         format!("{valid}\nprivate = "),
     ] {
         fs::write(&path, invalid).unwrap();
+        rejected(read(), "invalid_config", "document");
+    }
+}
+
+#[test]
+fn typed_toml_scalars_keep_their_shape() {
+    #[derive(Deserialize)]
+    struct Settings {
+        date: toml::value::Datetime,
+        label: String,
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("private-settings");
+    let read = || load_settings::<Settings>(&path);
+    fs::write(&path, "date = 2026-01-01\nlabel = 'day'").unwrap();
+    let settings = read().unwrap();
+    assert_eq!(settings.date.to_string(), "2026-01-01");
+    assert_eq!(settings.label, "day");
+    fs::write(&path, "date = 2026-01-01\nlabel = 2026-01-01").unwrap();
+    rejected(read(), "invalid_config", "document");
+}
+
+#[test]
+fn arrays_preserve_element_types_and_named_fields_inside_enum_variants() {
+    #[derive(Deserialize)]
+    struct Settings {
+        sizes: [u8; 2],
+        endpoints: Vec<Endpoint>,
+        mode: Mode,
+    }
+
+    #[derive(Deserialize)]
+    struct Endpoint {
+        address: String,
+    }
+
+    #[derive(Deserialize)]
+    enum Mode {
+        Local,
+        Remote { endpoint: Endpoint },
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("private-settings");
+    let read = || load_settings::<Settings>(&path);
+    let input = "sizes = [1, 2]\nendpoints = [{address = 'first'}, {address = 'second'}]\n";
+    fs::write(&path, format!("{input}mode = 'Local'")).unwrap();
+    let local = read().unwrap();
+    assert_eq!(local.sizes, [1, 2]);
+    assert!(matches!(local.mode, Mode::Local));
+    assert_eq!(local.endpoints.len(), 2);
+    assert_eq!(local.endpoints[1].address, "second");
+    let remote = format!("{input}[mode.Remote.endpoint]\naddress = 'private'");
+    fs::write(&path, &remote).unwrap();
+    let Mode::Remote { endpoint } = read().unwrap().mode else {
+        panic!("expected remote settings");
+    };
+    assert_eq!(endpoint.address, "private");
+    for bad in [
+        remote.replace("{address = 'second'}", "['private']"),
+        format!("{input}[mode.Remote]\nendpoint = ['private']"),
+        format!("{input}[mode]\nRemote = [{{address = 'private'}}]"),
+    ] {
+        fs::write(&path, bad).unwrap();
         rejected(read(), "invalid_config", "document");
     }
 }

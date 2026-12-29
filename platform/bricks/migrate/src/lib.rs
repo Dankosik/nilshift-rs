@@ -289,7 +289,7 @@ impl File {
             self.filename.into(),
             MigrationType::Simple,
             self.sql.into_sql_str(),
-            self.sql.starts_with("-- no-transaction"),
+            self.sql.lines().next() == Some("-- no-transaction"),
         ))
     }
 }

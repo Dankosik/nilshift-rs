@@ -311,7 +311,11 @@ async fn interrupt_checksum(conn: &mut PgConnection) -> sqlx::Result<()> {
 #[tokio::test]
 async fn killing_the_ledger_writer_rolls_back_only_the_uncommitted_file() -> Result<()> {
     let mut observer = reset().await?;
-    let plan = Plan::new("migrate", &[INITIAL, POPULATE, PENDING], &[CHECK])?;
+    let update = File {
+        sql: "-- no-transaction mode is unnecessary here\nINSERT INTO app.items VALUES (1, 'a')",
+        ..POPULATE
+    };
+    let plan = Plan::new("migrate", &[INITIAL, update, PENDING], &[CHECK])?;
     let failed = plan
         .run_with_queue(connect().await?, deadline(), interrupt_checksum)
         .await

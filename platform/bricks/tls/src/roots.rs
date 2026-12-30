@@ -55,16 +55,13 @@ enum Trust {
 }
 
 fn parse(input: &[u8], trust: Trust) -> Result<Roots, InvalidTrust> {
-    let expected = crate::pem_sections(input).map_err(|_| InvalidTrust)?;
-    let mut certificates = pem::parse_many(input).map_err(|_| InvalidTrust)?;
-    if certificates.len() != expected {
-        return Err(InvalidTrust);
-    }
-    if matches!(trust, Trust::Explicit) {
-        certificates.retain(|section| section.tag() == "CERTIFICATE");
-    }
+    let mut certificates = Vec::new();
     let mut store = RootCertStore::empty();
-    for section in &certificates {
+    for block in crate::pem_sections(input).map_err(|_| InvalidTrust)? {
+        let section = pem::parse(block).map_err(|_| InvalidTrust)?;
+        if matches!(trust, Trust::Explicit) && section.tag() != "CERTIFICATE" {
+            continue;
+        }
         if section.tag() != "CERTIFICATE" || section.headers().iter().next().is_some() {
             return Err(InvalidTrust);
         }
@@ -93,6 +90,7 @@ fn parse(input: &[u8], trust: Trust) -> Result<Roots, InvalidTrust> {
         store
             .add(CertificateDer::from(section.contents()))
             .map_err(|_| InvalidTrust)?;
+        certificates.push(section);
     }
     if store.is_empty() {
         return Err(InvalidTrust);

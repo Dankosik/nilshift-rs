@@ -151,7 +151,7 @@ impl Plan {
         let mut applied = 0;
         let result = timeout_at(deadline, async {
             let pid = lock(&mut conn, self.owner, deadline).await?;
-            let prefix = history::prepare(&mut conn, &self.files).await?;
+            let prefix = history::prepare(&mut conn, &self.files, deadline).await?;
             INDEXES.verify(&mut conn).await?;
             admit(deadline)?;
             upgrade(&mut conn)
@@ -159,8 +159,7 @@ impl Plan {
                 .map_err(|err| Error::Queue.database(err))?;
             verify_lock(&mut conn, pid).await?;
             for file in &self.files[prefix..] {
-                admit(deadline)?;
-                history::apply(&mut conn, file, pid).await?;
+                history::apply(&mut conn, file, pid, deadline).await?;
                 applied += 1;
             }
             let mut tx = conn

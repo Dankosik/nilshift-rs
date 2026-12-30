@@ -221,6 +221,75 @@ async fn reject_wrong_target_or_expired_admission_before_ledger_creation() -> Re
     Ok(())
 }
 
+async fn expire_before_commit(
+    observer: &mut PgConnection,
+    plan: &Plan,
+    statement: &str,
+) -> Result<()> {
+    let mut owner = connect().await?;
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut owner)
+        .await?;
+    let until = deadline();
+    let mut run = std::pin::pin!(plan.run(owner, until));
+    tokio::time::timeout_at(until, async {
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut run => panic!("missed {statement} before commit: {result:?}"),
+                () = std::future::ready(()) => (),
+            }
+            if sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT FROM pg_stat_activity
+                 WHERE pid = $1 AND state = 'idle in transaction'
+                   AND query LIKE $2)",
+            )
+            .bind(pid)
+            .bind(statement)
+            .fetch_one(&mut *observer)
+            .await?
+            {
+                return Ok::<_, sqlx::Error>(());
+            }
+        }
+    })
+    .await??;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(6)).await;
+    tokio::time::resume();
+    let err = run.await.unwrap_err();
+    assert_eq!((err.applied, err.reason), (0, Error::Deadline));
+    tokio::time::timeout_at(
+        deadline(),
+        sqlx::query("SELECT pg_advisory_xact_lock(4097083626)").execute(observer),
+    )
+    .await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn expiry_before_commit_keeps_ledger_creation_and_service_sql_uncommitted() -> Result<()> {
+    let mut observer = reset().await?;
+    let plan = Plan::new("migrate", &[INITIAL], &[CHECK])?;
+    expire_before_commit(
+        &mut observer,
+        &plan,
+        "CREATE TABLE migrations.applied_versions%",
+    )
+    .await?;
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT to_regclass('migrations.applied_versions') IS NULL
+            AND to_regclass('migrations._sqlx_migrations') IS NULL"
+        )
+        .fetch_one(&mut observer)
+        .await?
+    );
+    expire_before_commit(&mut observer, &plan, "%pg_catalog.pg_locks%").await?;
+    assert_eq!(plan.run(connect().await?, deadline()).await?, 1);
+    Ok(())
+}
+
 #[tokio::test]
 async fn killed_queue_session_cannot_continue_and_a_fresh_plan_takes_the_lock() -> Result<()> {
     let mut observer = reset().await?;

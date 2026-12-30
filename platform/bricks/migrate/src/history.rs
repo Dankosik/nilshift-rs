@@ -1,13 +1,18 @@
-use crate::Error;
+use crate::{Error, admit};
 use futures_util::TryStreamExt;
 use sqlx::{
     Connection, Executor, PgConnection,
     migrate::{Migrate, MigrateError, Migration},
 };
+use tokio::time::Instant;
 
 const LEDGER: &str = "migrations._sqlx_migrations";
 
-pub(super) async fn prepare(conn: &mut PgConnection, files: &[Migration]) -> Result<usize, Error> {
+pub(super) async fn prepare(
+    conn: &mut PgConnection,
+    files: &[Migration],
+    deadline: Instant,
+) -> Result<usize, Error> {
     let mut tx = conn
         .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ")
         .await
@@ -36,6 +41,7 @@ pub(super) async fn prepare(conn: &mut PgConnection, files: &[Migration]) -> Res
         (true, true) => applied_prefix(&mut tx, files).await?,
         _ => return Err(Error::History),
     };
+    admit(deadline)?;
     tx.commit().await.map_err(|_| Error::Session)?;
     Ok(prefix)
 }
@@ -82,7 +88,9 @@ pub(super) async fn apply(
     conn: &mut PgConnection,
     file: &Migration,
     pid: i32,
+    deadline: Instant,
 ) -> Result<(), Error> {
+    admit(deadline)?;
     if file.no_tx {
         sqlx::query(file.sql.clone())
             .execute(&mut *conn)
@@ -101,6 +109,7 @@ pub(super) async fn apply(
         .await
         .map_err(history)?;
     super::verify_lock(&mut tx, pid).await?;
+    admit(deadline)?;
     tx.commit()
         .await
         .map_err(|err| Error::Apply(file.version).database(err))

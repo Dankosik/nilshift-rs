@@ -50,13 +50,20 @@ the defaults below. Values are milliseconds.
 | Migration | 500 | 25 | 5000 | Server setting |
 
 The session check has a 250 ms budget. Call `check_access` with the required
-operation and a bound SQLx boolean query for its current grants. This uses the
-working pool. A service still owns its schema checks, projection, permissions
-and response to failures after readiness. Keep structural checks at startup.
+operation and a bound SQLx boolean query for its current grants. The target
+check and predicate run in one Repeatable Read transaction on the working
+pool. The check rolls back before returning the session. A service owns its
+schema checks, projection, permissions and response to failures after
+readiness. Keep structural checks at startup.
 
-`checkout` returns the native pooled connection. Borrow it for one Read
-Committed write transaction. The caller owns commit, rollback and recovery
-of an unknown outcome. Never race commit with request cancellation. Use
+`checkout` returns the native pooled connection. Cancellation or deadline
+expiry at handoff discards the session and frees the slot. Borrow a checked-out
+connection for one Read Committed write transaction. `WriteTimeouts::begin`
+returns `AlreadyInTransaction` if SQLx already tracks a transaction on that
+connection. Use SQLx transaction handles throughout, since raw SQL transaction
+control bypasses this tracking. The caller retains the outer transaction and
+owns commit, rollback and recovery of an unknown outcome.
+Never race commit with request cancellation. Use
 `release` for a reusable session. It waits for SQLx to complete the return,
 including any pending rollback. A cancelled return can discard the connection.
 Discard an uncertain session explicitly. A release result cannot settle the

@@ -241,10 +241,69 @@ async fn cancellation_in_a_successful_checkout_prevents_handoff() {
         Error::Cancelled
     );
     assert!(token.is_cancelled());
+    assert_eq!(pool.size(), 0);
     let next = CancellationToken::new();
     let conn = checkout(&pool, deadline(), &next).await.unwrap();
     release(conn, deadline(), &next).await.unwrap();
     close(&pool, deadline()).await.unwrap();
+}
+
+#[tokio::test]
+async fn access_checks_share_one_transaction_and_leave_the_session_clean() {
+    let pool = open("ledger_app", Purpose::Application).await.unwrap();
+    let token = CancellationToken::new();
+    let predicate = sqlx::query_scalar(
+        "SELECT current_setting('transaction_isolation') = 'repeatable read'
+            AND transaction_timestamp() < statement_timestamp()
+            AND set_config('lock_timeout', $1, false) = $1",
+    )
+    .bind("123ms");
+    check_access(&pool, Access::Write, predicate, deadline(), &token)
+        .await
+        .unwrap();
+    let lock: String = sqlx::query_scalar("SHOW lock_timeout")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(lock, "75ms");
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn refused_nested_write_preserves_the_outer_commit() {
+    let mut observer = direct("postgres").await;
+    observer
+        .execute(
+            "CREATE TABLE app.outer_write(id int); GRANT INSERT ON app.outer_write TO ledger_app",
+        )
+        .await
+        .unwrap();
+    let pool = open("ledger_app", Purpose::Application).await.unwrap();
+    let token = CancellationToken::new();
+    let mut conn = checkout(&pool, deadline(), &token).await.unwrap();
+    let write = WriteTimeouts::default();
+    let mut outer = write.begin(&mut conn, deadline(), &token).await.unwrap();
+    outer
+        .execute("INSERT INTO app.outer_write VALUES (42)")
+        .await
+        .unwrap();
+    let refused = write
+        .begin(&mut outer, deadline(), &token)
+        .await
+        .unwrap_err();
+    outer.commit().await.unwrap();
+    release(conn, deadline(), &token).await.unwrap();
+    let rows = sqlx::query_scalar::<_, i32>("SELECT id FROM app.outer_write")
+        .fetch_all(&mut observer)
+        .await
+        .unwrap();
+    observer
+        .execute("DROP TABLE app.outer_write")
+        .await
+        .unwrap();
+    pool.close().await;
+    assert_eq!(rows, [42]);
+    assert_eq!(refused, Error::AlreadyInTransaction);
 }
 
 #[tokio::test]

@@ -17,10 +17,11 @@ one-shot command and return when finished.
 
 Preparation must tolerate cancellation at an await. A stop already
 received prevents preparation. A ready startup failure takes precedence
-over concurrent cancellation. Late success cannot open admission. Panic
-recovery requires unwinding and the executable must install its own safe
-panic hook. The failure report keeps typed causes for the caller and
-redacts their payloads in debug output.
+over concurrent cancellation. Late success cannot open admission. A stop
+observed before the first serving poll skips the serving closure, including
+one-shot commands. Panic recovery requires unwinding and the executable
+must install its own safe panic hook. The failure report keeps typed causes
+for the caller and redacts their payloads in debug output.
 
 ## Work and withdrawal
 
@@ -44,6 +45,8 @@ redacts their payloads in debug output.
 ## Shutdown and recovery
 
 The transport, admitted users and registered drains share one deadline.
+When a signal initiates shutdown, the drain budget starts at the supplied
+signal instant, including during preparation.
 Drains run in registration order. Only confirmed drain permits cleanup.
 Cleanup gets a separate budget even on partial startup. Every close runs
 in reverse acquisition order with the same absolute cleanup deadline.

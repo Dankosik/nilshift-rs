@@ -16,8 +16,14 @@ fn ca() -> String {
 fn explicit_roots_are_fixed_at_load_time() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("system");
-    let pem = ca() + &ca();
-    fs::write(&path, &pem).unwrap();
+    let first = ca();
+    let second = ca();
+    fs::write(
+        &path,
+        format!("{first}# ----- next root -----\n----- issuer notes -----\n-----\n{second}"),
+    )
+    .unwrap();
+    let pem = first + &second;
     let roots = load_roots(&path, "database.ca_file").unwrap();
     let client = load_roots(&path, "database.ca_file").unwrap();
     fs::write(&path, "private").unwrap();
@@ -44,6 +50,26 @@ fn explicit_roots_support_leaf_trust_and_exclude_unrelated_pem_from_the_snapshot
     );
     assert!(ca_roots(leaf.as_bytes()).is_err());
     assert!(ca_roots((other + &ca()).as_bytes()).is_err());
+}
+
+#[test]
+fn rotation_rejects_truncated_boundaries_and_inline_end_markers() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rotation.pem");
+    let old = ca();
+    let new = ca();
+    let inline_end = new.replace("\n-----END", "-----END CERTIFICATE-----\n-----END");
+    for broken in [
+        "-----",
+        "-----BEGI",
+        "-----BEGINCERTIFICATE-----",
+        &inline_end,
+    ] {
+        let bundle = format!("{old}{broken}");
+        fs::write(&path, &bundle).unwrap();
+        assert!(load_roots(&path, "ca").is_err());
+        assert!(ca_roots(bundle.as_bytes()).is_err());
+    }
 }
 
 #[test]

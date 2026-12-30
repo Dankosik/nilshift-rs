@@ -1,4 +1,6 @@
-use std::{cell::Cell, fmt, future::poll_fn, net::SocketAddr, task::Poll, time::Duration};
+use std::{
+    cell::Cell, fmt, future::poll_fn, mem::DropGuard, net::SocketAddr, task::Poll, time::Duration,
+};
 
 use sqlx::{
     ConnectOptions, Connection, PgConnection, PgPool, Postgres, Transaction,
@@ -51,6 +53,7 @@ pub enum Access {
 #[non_exhaustive]
 pub enum Error {
     Config(&'static str),
+    AlreadyInTransaction,
     Cancelled,
     Deadline,
     AcquireTimeout,
@@ -70,6 +73,7 @@ impl fmt::Display for Error {
                     "configuration_invalid component=postgres field={field}"
                 );
             }
+            Self::AlreadyInTransaction => "postgres_already_in_transaction",
             Self::Cancelled => "postgres_cancelled",
             Self::Deadline => "postgres_deadline",
             Self::AcquireTimeout => "postgres_acquire_timeout",
@@ -215,7 +219,12 @@ pub async fn checkout(
     deadline: Instant,
     cancel: &CancellationToken,
 ) -> Result<PoolConnection<Postgres>, Error> {
-    acquire(deadline, cancel, pool.acquire()).await
+    let checked = acquire(deadline, cancel, async {
+        let conn = pool.acquire().await?;
+        Ok(DropGuard::new(conn, |conn| drop(conn.detach())))
+    })
+    .await?;
+    Ok(DropGuard::dismiss(checked))
 }
 
 pub async fn check_access(
@@ -227,17 +236,21 @@ pub async fn check_access(
 ) -> Result<(), Error> {
     let mut conn = checkout(pool, deadline, cancel).await?;
     let result = wait(deadline, cancel, async {
+        let mut tx = conn.begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ")
+            .await.map_err(classify)?;
+        active(deadline, cancel)?;
         let primary: bool = sqlx::query_scalar(
             "SELECT NOT pg_is_in_recovery() AND ($1 OR NOT current_setting('transaction_read_only')::boolean)"
         )
         .bind(matches!(access, Access::Read))
-        .fetch_one(&mut *conn)
+        .fetch_one(&mut *tx)
         .await.map_err(classify)?;
         if !primary {
             return Err(Error::Target);
         }
         active(deadline, cancel)?;
-        let allowed = predicate.fetch_one(&mut *conn).await.map_err(classify)?;
+        let allowed = predicate.fetch_one(&mut *tx).await.map_err(classify)?;
+        tx.rollback().await.map_err(classify)?;
         allowed.then_some(()).ok_or(Error::Target)
     }).await;
     release(conn, deadline, cancel).await?;
@@ -254,6 +267,9 @@ impl WriteTimeouts {
         wait(deadline, cancel, async {
             let lock = millis("write_lock_ms", self.lock_ms, 650, 60_000)?;
             let statement = millis("write_statement_ms", self.statement_ms, 750, 300_000)?;
+            if conn.is_in_transaction() {
+                return Err(Error::AlreadyInTransaction);
+            }
             let mut tx = conn.begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
                 .await.map_err(classify)?;
             active(deadline, cancel)?;

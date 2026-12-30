@@ -35,7 +35,7 @@ async fn cancellation_during_partial_startup_unwinds_in_reverse_with_a_fresh_bud
                 Err(Shutdown::CleanupFailed)
             });
             sleep(Duration::from_secs(4)).await;
-            cancel.send(Instant::now()).unwrap();
+            cancel.send(start).unwrap();
             pending::<Result<(), ()>>().await
         },
         |_, _| async { panic!("serving during startup cancellation") },
@@ -47,6 +47,64 @@ async fn cancellation_during_partial_startup_unwinds_in_reverse_with_a_fresh_bud
     assert_eq!(closed.await.unwrap(), (deadline, Ok(deadline)));
     assert_eq!(failure.cause, Some(Cause::Cancelled));
     assert_eq!(failure.shutdown, Some(Shutdown::CleanupFailed));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_delayed_stop_during_preparation_keeps_the_original_drain_deadline() {
+    let at = Instant::now();
+    let (observed, join) = oneshot::channel();
+    let failure = run(
+        limits(),
+        async {
+            sleep(Duration::from_secs(2)).await;
+            at
+        },
+        async move |scope| {
+            let stopping = scope.stopping();
+            scope.on_drain(move |deadline| async move {
+                observed.send((stopping.await, deadline)).unwrap();
+                sleep(Duration::from_secs(2)).await;
+                Ok(())
+            });
+            pending::<Result<(), ()>>().await
+        },
+        |_, _| async { panic!("served during cancellation") },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(join.await.unwrap(), (at, at + Duration::from_secs(3)));
+    assert_eq!(failure.cause, Some(Cause::Cancelled));
+    assert_eq!(failure.shutdown, Some(Shutdown::DrainTimeout));
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_before_the_first_serving_poll_skips_the_one_shot_command() {
+    let (signal, stop) = oneshot::channel();
+    let (close, closed) = oneshot::channel();
+    let start = Instant::now();
+    let failure = run(
+        limits(),
+        async {
+            let at = stop.await.unwrap();
+            tokio::task::yield_now().await;
+            at
+        },
+        async move |scope| {
+            scope.on_close(move |_| async move {
+                close.send(()).unwrap();
+                Ok(())
+            });
+            sleep(Duration::from_secs(4)).await;
+            signal.send(start).unwrap();
+            Ok::<_, ()>(())
+        },
+        |_, _| -> std::future::Ready<_> { panic!("started a command after withdrawal") },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(failure.cause, Some(Cause::Cancelled));
+    assert_eq!(failure.shutdown, None);
+    closed.await.unwrap();
 }
 
 #[tokio::test(start_paused = true)]

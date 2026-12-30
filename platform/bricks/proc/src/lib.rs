@@ -126,8 +126,9 @@ where
         drains: Vec::new(),
         cleanup: Vec::new(),
     };
-    let mut stop = pin!(stop);
-    let startup = if stop.as_mut().now_or_never().is_some() {
+    let mut stop = pin!(stop.map(|at| at.min(Instant::now())));
+    let mut stopped_at = stop.as_mut().now_or_never();
+    let startup = if stopped_at.is_some() {
         Err(Cause::Cancelled)
     } else if Instant::now() >= limits.startup {
         Err(Cause::StartupTimeout)
@@ -137,18 +138,28 @@ where
             result = AssertUnwindSafe(async { prepare(&mut scope).await }).catch_unwind() => match result {
                 Err(_) => Err(Cause::StartupPanicked),
                 Ok(Err(error)) => Err(Cause::Startup(error)),
-                Ok(Ok(_)) if stop.as_mut().now_or_never().is_some() => Err(Cause::Cancelled),
-                Ok(Ok(_)) if Instant::now() >= limits.startup => Err(Cause::StartupTimeout),
-                Ok(Ok(ready)) => Ok(ready),
+                Ok(Ok(ready)) => {
+                    stopped_at = stop.as_mut().now_or_never();
+                    if stopped_at.is_some() {
+                        Err(Cause::Cancelled)
+                    } else if Instant::now() >= limits.startup {
+                        Err(Cause::StartupTimeout)
+                    } else {
+                        Ok(ready)
+                    }
+                }
             },
-            _ = &mut stop => Err(Cause::Cancelled),
+            at = &mut stop => {
+                stopped_at = Some(at);
+                Err(Cause::Cancelled)
+            },
             _ = sleep_until(limits.startup) => Err(Cause::StartupTimeout),
         }
     };
     let scope = Arc::new(scope);
     let (cause, drained) = match startup {
         Err(cause) => {
-            let at = Instant::now();
+            let at = stopped_at.unwrap_or_else(Instant::now);
             withdraw.send_replace(Some(at));
             (
                 Some(cause),
@@ -219,21 +230,28 @@ where
     };
     let mut serving =
         pin!(AssertUnwindSafe(async { serve(admission.clone()).await }).catch_unwind());
+    let mut started = false;
     let mut cause = None;
     let (at, result) = tokio::select! {
         biased;
-        at = stop => (at.min(Instant::now()), None),
+        at = stop => (at, None),
         Some(UserFailed) = users.recv() => {
             cause = Some(Cause::UserFailed);
             (Instant::now(), None)
         }
-        result = &mut serving => (Instant::now(), Some(result)),
+        result = async {
+            started = true;
+            serving.as_mut().await
+        } => (Instant::now(), Some(result)),
     };
     users.close();
     withdraw.send_replace(Some(at));
     let Some(deadline) = at.checked_add(limits.drain) else {
         return (cause, Err(Shutdown::DrainTimeout));
     };
+    if !started {
+        return (Some(Cause::Cancelled), Ok(deadline));
+    }
     let drained = timeout_at(deadline, async {
         let result = match result {
             Some(result) => result,
@@ -304,7 +322,6 @@ impl Scope {
             }
         }
         let deadline = Instant::now()
-            .min(drain_deadline)
             .checked_add(cleanup)
             .ok_or(Shutdown::CleanupTimeout)?;
         let mut result = Ok(());

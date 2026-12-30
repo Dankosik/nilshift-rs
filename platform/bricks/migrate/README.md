@@ -65,7 +65,9 @@ definition. If a failed build left an invalid index, drop it concurrently and
 correct the cause first. The plan refuses invalid indexes on entry. A fresh
 run executes any unrecorded statement again before recording its version.
 
-On failure, `Failure.applied` counts only confirmed history commits in this run.
+The plan checks the absolute deadline again before committing the initial
+ledger transaction and each file transaction. On failure, `Failure.applied`
+counts only confirmed history commits in this run.
 A deadline, dropped future or lost session can leave further outcomes unknown.
 Stop. Confirm the lock is free, compare both histories with the released
 artifacts, and inspect actual objects and the queue ledger. Recover missing

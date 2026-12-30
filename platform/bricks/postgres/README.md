@@ -1,10 +1,13 @@
 # PostgreSQL sessions
 
 Use one native SQLx pool per process, role and purpose. A service supplies its
-owner name, address, database, login, validated password and roots, pool size
-and operating limits. Prepare the password with `config::read_secret` and the
+owner name, address, database, login, validated password, trust roots and
+timeouts. Prepare the password with `config::read_secret` and the
 trust bundle with `tls::load_roots` before connecting. The database must match
 the owner. Keep `PG*` variables out of the environment.
+
+Pass the pool size to `open_pool(owner, purpose, max_connections, deadline, cancel)`.
+`connect_migrator(owner, deadline, cancel)` opens one direct connection.
 
 | Entry point | Login suffix | Required primary |
 | --- | --- | --- |

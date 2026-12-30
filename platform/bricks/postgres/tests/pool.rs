@@ -25,7 +25,6 @@ fn config(user: &str) -> Config<'_> {
         user,
         password: config::read_secret(&files().join(user), "password").unwrap(),
         roots: tls::load_roots(&files().join("ca.pem"), "ca").unwrap(),
-        max_connections: 1,
         timeouts: Default::default(),
     }
 }
@@ -52,7 +51,7 @@ async fn direct(user: &str) -> PgConnection {
 
 async fn open(user: &str, purpose: Purpose) -> Result<PgPool, Error> {
     config(user)
-        .open_pool("ledger", purpose, deadline(), &CancellationToken::new())
+        .open_pool("ledger", purpose, 1, deadline(), &CancellationToken::new())
         .await
 }
 
@@ -68,7 +67,7 @@ async fn trust_and_login_failures_are_distinct_and_redacted() {
     untrusted.roots = tls::load_roots(&files().join("unrelated.pem"), "ca").unwrap();
     let token = CancellationToken::new();
     let failure = untrusted
-        .open_pool("ledger", Purpose::Application, deadline(), &token)
+        .open_pool("ledger", Purpose::Application, 1, deadline(), &token)
         .await
         .unwrap_err();
     assert_eq!(failure, Error::Trust);
@@ -87,14 +86,15 @@ async fn trust_and_login_failures_are_distinct_and_redacted() {
 #[tokio::test]
 async fn owner_role_limits_and_address_are_checked_before_connecting() {
     let token = CancellationToken::new();
-    for (field, cfg) in [
-        ("user", config("ledger_worker")),
+    for (field, cfg, max_connections) in [
+        ("user", config("ledger_worker"), 1),
         (
             "database",
             Config {
                 database: "another",
                 ..config("ledger_app")
             },
+            1,
         ),
         (
             "address",
@@ -102,14 +102,10 @@ async fn owner_role_limits_and_address_are_checked_before_connecting() {
                 address: "192.0.2.1:5432".parse().unwrap(),
                 ..config("ledger_app")
             },
+            1,
         ),
-        (
-            "max_connections",
-            Config {
-                max_connections: 1 << 18,
-                ..config("ledger_app")
-            },
-        ),
+        ("max_connections", config("ledger_app"), 0),
+        ("max_connections", config("ledger_app"), 1 << 18),
         (
             "statement_ms",
             Config {
@@ -119,10 +115,17 @@ async fn owner_role_limits_and_address_are_checked_before_connecting() {
                 },
                 ..config("ledger_app")
             },
+            1,
         ),
     ] {
         let error = cfg
-            .open_pool("ledger", Purpose::Application, deadline(), &token)
+            .open_pool(
+                "ledger",
+                Purpose::Application,
+                max_connections,
+                deadline(),
+                &token,
+            )
             .await
             .unwrap_err();
         assert_eq!(error, Error::Config(field));
@@ -131,15 +134,9 @@ async fn owner_role_limits_and_address_are_checked_before_connecting() {
             format!("configuration_invalid component=postgres field={field}")
         );
     }
-    let mut cfg = config("ledger_migrator");
-    cfg.max_connections = 2;
-    assert!(matches!(
-        cfg.connect_migrator("ledger", deadline(), &token).await,
-        Err(Error::Config("max_connections"))
-    ));
     assert!(matches!(
         config("ledger_app")
-            .open_pool("ledger_app", Purpose::Application, deadline(), &token)
+            .open_pool("ledger_app", Purpose::Application, 1, deadline(), &token)
             .await,
         Err(Error::Config("owner"))
     ));
@@ -200,7 +197,7 @@ async fn migration_preserves_server_idle_timeout_and_rejects_schema_drift() {
 async fn pool_is_exercised_before_handoff() {
     let cancel = CancellationToken::new();
     let pool = config("ledger_app")
-        .open_pool("ledger", Purpose::Application, deadline(), &cancel)
+        .open_pool("ledger", Purpose::Application, 1, deadline(), &cancel)
         .await
         .unwrap();
     assert_eq!(pool.num_idle(), 1);
@@ -255,7 +252,7 @@ async fn cancellation_at_capacity_and_begin_releases_the_single_slot() {
     let active = CancellationToken::new();
     let cancel = CancellationToken::new();
     let pool = config("ledger_app")
-        .open_pool("ledger", Purpose::Application, deadline(), &active)
+        .open_pool("ledger", Purpose::Application, 1, deadline(), &active)
         .await
         .unwrap();
     let mut held = checkout(&pool, deadline(), &active).await.unwrap();
@@ -471,11 +468,9 @@ async fn read_only_checks() {
 async fn grants_are_live_on_an_idle_backend_and_replacements_must_pass_session_checks() {
     let mut admin = direct("postgres").await;
     admin.execute("CREATE TABLE app.pool_test(id INT); GRANT SELECT(id) ON app.pool_test TO ledger_worker").await.unwrap();
-    let mut cfg = config("ledger_worker");
-    cfg.max_connections = 2;
     let cancel = CancellationToken::new();
-    let pool = cfg
-        .open_pool("ledger", Purpose::Worker, deadline(), &cancel)
+    let pool = config("ledger_worker")
+        .open_pool("ledger", Purpose::Worker, 2, deadline(), &cancel)
         .await
         .unwrap();
     let mut first = checkout(&pool, deadline(), &cancel).await.unwrap();

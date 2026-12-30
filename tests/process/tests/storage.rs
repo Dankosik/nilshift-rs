@@ -48,7 +48,6 @@ async fn one_shot_release_uses_a_verified_session_and_rechecks_on_restart() {
             user: &settings.user,
             password: config::read_secret(&files.join("ledger_migrator"), "password").unwrap(),
             roots: tls::load_roots(&files.join("ca.pem"), "ca").unwrap(),
-            max_connections: 1,
             timeouts: Default::default(),
         };
         let deadline = Instant::now() + Duration::from_secs(5);

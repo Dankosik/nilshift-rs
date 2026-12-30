@@ -15,7 +15,6 @@ pub struct Config<'a> {
     pub user: &'a str,
     pub password: config::Secret,
     pub roots: tls::Roots,
-    pub max_connections: u32,
     pub timeouts: Timeouts,
 }
 
@@ -89,14 +88,15 @@ impl Config<'_> {
         self,
         owner: &str,
         purpose: Purpose,
+        max_connections: u32,
         deadline: Instant,
         cancel: &CancellationToken,
     ) -> Result<PgPool, Error> {
         active(deadline, cancel)?;
-        let target = self.prepare(owner, Some(purpose))?;
+        let target = self.prepare(owner, Some((purpose, max_connections)))?;
         let session = target.session;
         let pool = PgPoolOptions::new()
-            .max_connections(target.limit)
+            .max_connections(max_connections)
             .acquire_timeout(target.connect)
             .after_connect(move |conn, _| {
                 let session = session.clone();
@@ -130,7 +130,7 @@ impl Config<'_> {
         .await
     }
 
-    fn prepare(self, owner: &str, purpose: Option<Purpose>) -> Result<Target, Error> {
+    fn prepare(self, owner: &str, pool: Option<(Purpose, u32)>) -> Result<Target, Error> {
         if !owner.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
             || owner.len() > 31
             || !owner
@@ -142,6 +142,7 @@ impl Config<'_> {
         if self.database != owner {
             return Err(Error::Config("database"));
         }
+        let purpose = pool.map(|(purpose, _)| purpose);
         let role = match purpose {
             Some(Purpose::Application | Purpose::AuthoritativeRead) => "app",
             Some(Purpose::Worker) => "worker",
@@ -158,12 +159,10 @@ impl Config<'_> {
         if std::env::vars_os().any(|(key, _)| key.as_encoded_bytes().starts_with(b"PG")) {
             return Err(Error::Config("environment"));
         }
-        let migration = purpose.is_none();
-        if !(1..(1 << 18)).contains(&self.max_connections)
-            || (migration && self.max_connections != 1)
-        {
+        if pool.is_some_and(|(_, limit)| !(1..(1 << 18)).contains(&limit)) {
             return Err(Error::Config("max_connections"));
         }
+        let migration = pool.is_none();
         let t = self.timeouts;
         let connect = millis("connect_ms", t.connect_ms, 500, 60_000)?;
         let lock = millis(
@@ -200,7 +199,6 @@ impl Config<'_> {
         Ok(Target {
             options,
             connect: Duration::from_millis(connect.into()),
-            limit: self.max_connections,
             session: Session {
                 database: owner.into(),
                 login,
@@ -293,7 +291,6 @@ pub async fn close(pool: &PgPool, deadline: Instant) -> Result<(), Error> {
 struct Target {
     options: PgConnectOptions,
     connect: Duration,
-    limit: u32,
     session: Session,
 }
 

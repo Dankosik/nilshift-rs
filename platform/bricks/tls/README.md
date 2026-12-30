@@ -16,6 +16,8 @@ Typed PEM decoding skips sections of other types and reads only the first matchi
 
 Select the TLS brick only for processes that need it. `tls::load_roots(path, "database.ca_file")` reads an explicit PEM bundle from a [regular file](../config/README.md#files-and-diagnostics) up to 4 MiB. Every path names a file, including `system`. No machine roots are added.
 
+Use canonical Base64 in PEM trust bundles, including OTLP CA files. Keep any required trailing `=` padding. Before upgrading, re-export certificates with missing padding to avoid an `invalid_trust` startup failure.
+
 The loader accepts explicitly trusted certificates, including a self-signed leaf. It discards unrelated, well-formed PEM blocks. An empty set, malformed boundary, certificate header or damaged certificate fails the whole load. Like the [Go file loader](https://github.com/Dankosik/nilshift/blob/66c70edb07c8420c98d508d651708c6d6256e720/internal/platform/tlsroots/roots.go), it fixes the trusted set at startup. Rust also checks certificate validity at load time and signing usage on authorities because Rustls converts certificates to trust anchors. Keep host clocks accurate and restart before a root expires.
 
 Pass `roots.into_store()` to Rustls for a store containing only these anchors. An anchor delegates trust to its public key. If a driver needs PEM bytes, `roots.into_pem()` emits just the validated certificates from the same load. Check the driver's own defaults before relying on exclusive trust. A driver can add built-in roots when it consumes those bytes.

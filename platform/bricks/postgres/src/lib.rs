@@ -5,6 +5,7 @@ use sqlx::{
     pool::PoolConnection,
     postgres::{PgArguments, PgConnectOptions, PgPoolOptions, PgSslMode},
     query::QueryScalar,
+    types::Text,
 };
 use tokio::time::{Instant, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
@@ -260,8 +261,8 @@ impl WriteTimeouts {
                 "SELECT NOT pg_is_in_recovery() AND NOT current_setting('transaction_read_only')::boolean,
                     set_config('lock_timeout', $1, true), set_config('statement_timeout', $2, true)"
             )
-            .bind(lock.to_string())
-            .bind(statement.to_string())
+            .bind(Text(lock))
+            .bind(Text(statement))
             .fetch_one(&mut *tx)
             .await.map_err(classify)?;
             writable.then_some(tx).ok_or(Error::Target)

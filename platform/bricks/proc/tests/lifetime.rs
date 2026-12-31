@@ -180,7 +180,7 @@ async fn stuck_user_keeps_the_dependency_alive_and_cannot_restart_cleanup() {
                 ack.send(()).unwrap();
             })
             .unwrap();
-            Err(ServeError::Failed("listener error"))
+            Err(ServeError::FailedWithHandlersDrained("listener error"))
         },
     )
     .await
@@ -254,6 +254,40 @@ async fn a_ready_startup_error_survives_simultaneous_cancellation() {
     .await
     .unwrap_err();
     assert_eq!(failure.cause, Some(Cause::Startup("access denied")));
+}
+
+#[tokio::test(start_paused = true)]
+async fn successful_preparation_at_the_deadline_honors_stop_before_timeout() {
+    for (stop_delay, expected) in [
+        (Duration::ZERO, Cause::Cancelled),
+        (Duration::from_secs(1), Cause::StartupTimeout),
+    ] {
+        let limits = limits();
+        let at = limits.startup;
+        let (close, mut closed) = oneshot::channel();
+        let failure = run(
+            limits,
+            async {
+                let stop = at + stop_delay;
+                tokio::time::sleep_until(stop).await;
+                stop
+            },
+            async |scope| {
+                tokio::time::sleep_until(at).await;
+                scope.on_close(move |_| async move {
+                    close.send(()).unwrap();
+                    Ok(())
+                });
+                Ok::<_, ()>(())
+            },
+            |_, _| async { panic!("served after startup deadline") },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(failure.cause, Some(expected));
+        assert_eq!(failure.shutdown, None);
+        assert_eq!(closed.try_recv(), Ok(()));
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -452,6 +486,13 @@ async fn invalid_limits_and_preexisting_cancellation_prevent_preparation() {
             Cause::InvalidLimits,
         ),
         (defaults, Cause::Cancelled),
+        (
+            Limits {
+                startup: Instant::now(),
+                ..defaults
+            },
+            Cause::Cancelled,
+        ),
     ] {
         let failure = run(
             limits,

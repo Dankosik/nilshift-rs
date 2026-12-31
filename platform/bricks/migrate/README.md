@@ -28,6 +28,16 @@ change the backend while the plan still owns the same client socket.
 
 ## What goes into a release
 
+If the plan reports `migration_sources`, check the declarations below.
+The diagnostic omits the supplied names and SQL.
+
+- The owner starts with a lowercase ASCII letter, contains only lowercase
+  ASCII letters and digits, and fits in 31 bytes.
+- Supply at least one file. File slugs and individual check-name segments
+  start with a lowercase ASCII letter and may continue with lowercase
+  ASCII letters, digits or underscores. Separate check-name segments with
+  dots. Empty segments, duplicate names and the reserved name `app_indexes`
+  are invalid. Every file and check needs nonblank SQL.
 - Name files `00001_example.sql` with distinct positive five-digit versions.
   The plan orders them by version. Append higher versions and preserve all
   released names and bytes. Never include explicit transaction control.
@@ -58,6 +68,12 @@ together. Transactional SQL commits in that same transaction. The two tables
 must agree with the same prefix before any queue or service work and with
 the full release before success.
 
+SQLx 0.9.1's `list_applied_migrations` returns versions and checksums
+sorted by version. The version-zero row in `applied_versions` records
+initialization, and `position` records the order of application. Joining
+both tables in that order also exposes missing counterparts, failed
+entries and renamed files that the SQLx list alone cannot distinguish.
+
 Nontransactional SQL runs first on the locked session. An interruption can
 leave a new index without a history entry. Inspect its definition and validity
 before rerunning the identical file. A matching name alone can hide a different
@@ -70,11 +86,28 @@ ledger transaction and each file transaction. On failure, `Failure.applied`
 counts only confirmed history commits in this run.
 A deadline, dropped future or lost session can leave further outcomes unknown.
 Stop. Confirm the lock is free, compare both histories with the released
-artifacts, and inspect actual objects and the queue ledger. Recover missing
-evidence from verified backups under operator control. Never fill gaps from
-the incoming package. After repair, start a new plan with a fresh verified
-session. Protect both histories and backups together. If every trace of the
-installation is erased, local checks cannot distinguish it from a new database.
+artifacts, and inspect actual objects and the queue ledger.
+
+All releases coordinate on the single bigint advisory key `4097083626`.
+Inspect `pg_locks` for the target database and `locktype = 'advisory'`,
+`classid = 0`, `objid = 4097083626` and `objsubid = 1`. The high 32 bits
+of this key are zero, so the low word in `objid` holds the entire key.
+The plan verifies a granted `ExclusiveLock` held by its own backend PID.
+During recovery check all holders of that key, including other PIDs and
+shared locks, before concluding it is free.
+
+Recover missing evidence from verified backups under operator control.
+Never fill gaps from the incoming package. After repair, start a new plan
+with a fresh verified session. Protect both histories and backups together.
+If every trace of the installation is erased, local checks cannot distinguish
+it from a new database.
 
 Run `cargo test --locked -p migrate --test plan` for offline checks and
 `just test-storage` for the disposable PostgreSQL fixture.
+The deadline test relays replies over loopback. A TCP read can split
+a reply, and preparing a statement can end in `ReadyForQuery` without
+executing it. The relay forwards the complete response through
+`CommandComplete` and `ReadyForQuery` in a transaction. The observer
+checks the target statement before SQLx consumes that reply. The test
+then advances the clock and forwards any remaining client writes so a
+late commit would be visible to the independent observer.

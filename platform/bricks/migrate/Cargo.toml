@@ -26,4 +26,8 @@ workspace = true
 
 [dev-dependencies.tokio]
 workspace = true
-features = ["test-util"]
+features = ["io-util", "net", "test-util"]
+
+[dev-dependencies.tokio-util]
+workspace = true
+features = ["codec"]

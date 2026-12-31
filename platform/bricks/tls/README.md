@@ -12,6 +12,8 @@ Supply the leaf first, followed by any intermediate certificates. Rustls PEM dec
 
 Startup checks matching boundary lines in the original UTF-8 text, then decodes each complete section separately. The chain must contain only certificates, and the key file must have exactly one section.
 
+The same boundary scan protects client trust bundles. Rustls typed PEM readers can skip sections of another type. In `pem` 4.0.1, `parse_many` can stop at an incomplete trailing section and return the earlier ones. Checking the entire input before decoding prevents a damaged rotation from passing with only part of the supplied bundle.
+
 ## Client trust
 
 Select the TLS brick only for processes that need it. `tls::load_roots(path, "database.ca_file")` reads an explicit PEM bundle from a [regular file](../config/README.md#files-and-diagnostics) up to 4 MiB. Every path names a file, including `system`. No machine roots are added.

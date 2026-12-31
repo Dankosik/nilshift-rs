@@ -21,25 +21,31 @@ async fn operation_caps_share_the_parent_and_leave_positive_time_for_a_reply() {
 }
 
 #[test]
-fn reserve_boundary_keeps_submillisecond_work_time() {
+fn request_timeout_floor_keeps_submillisecond_work_time() {
     let ms = Duration::from_millis;
     let mut write = Write::default();
-    assert_eq!(write.reserve(), Ok(ms(600)));
-    assert_eq!(write.full_reserve(), Ok(ms(1400)));
+    assert_eq!(write.request_timeout_floor(), Ok(ms(600)));
+    assert_eq!(write.full_write_budget(), Ok(ms(1400)));
     assert_eq!(
-        write.validate_timeout(ms(600)),
+        write.validate_request_timeout(ms(600)),
         Err(WriteError::RequestTimeout)
     );
-    assert_eq!(write.validate_timeout(ms(601)), Ok(()));
+    assert_eq!(write.validate_request_timeout(ms(601)), Ok(()));
     write.commit_reserve = ms(551) - Duration::from_nanos(1);
-    assert_eq!(write.validate_timeout(ms(601)), Ok(()));
+    assert_eq!(write.validate_request_timeout(ms(601)), Ok(()));
     write.commit_reserve = ms(551);
     assert_eq!(
-        write.validate_timeout(ms(601)),
+        write.validate_request_timeout(ms(601)),
         Err(WriteError::RequestTimeout)
     );
-    write.minimum_request = ms(700);
-    assert_eq!(write.reserve(), Ok(ms(700)));
+    write.minimum_request = ms(1500);
+    assert_eq!(write.request_timeout_floor(), Ok(ms(1500)));
+    assert_eq!(write.full_write_budget(), Ok(ms(1400)));
+    assert_eq!(
+        write.validate_request_timeout(ms(1500)),
+        Err(WriteError::RequestTimeout)
+    );
+    assert_eq!(write.validate_request_timeout(ms(1501)), Ok(()));
 }
 
 #[test]
@@ -51,16 +57,26 @@ fn invalid_write_profiles_report_the_first_unusable_field() {
         timeout: Duration::MAX,
         ..Write::default()
     };
-    assert_eq!(write.reserve(), Err(WriteError::AcquireTimeout));
+    assert_eq!(
+        write.request_timeout_floor(),
+        Err(WriteError::AcquireTimeout)
+    );
     write.acquire_timeout = Duration::from_millis(50);
-    assert_eq!(write.reserve(), Err(WriteError::SlowAcquireThreshold));
+    assert_eq!(
+        write.request_timeout_floor(),
+        Err(WriteError::SlowAcquireThreshold)
+    );
     write.slow_acquire_threshold = Duration::from_millis(10);
-    assert_eq!(write.reserve(), Err(WriteError::CommitReserve));
+    assert_eq!(
+        write.request_timeout_floor(),
+        Err(WriteError::CommitReserve)
+    );
     write.commit_reserve = Duration::from_millis(550);
-    assert_eq!(write.full_reserve(), Err(WriteError::Timeout));
+    assert_eq!(write.full_write_budget(), Err(WriteError::Timeout));
+    assert_eq!(write.request_timeout_floor(), Err(WriteError::Timeout));
     write.timeout = write.commit_reserve;
     assert_eq!(
-        write.validate_timeout(Duration::from_secs(2)),
+        write.validate_request_timeout(Duration::from_secs(2)),
         Err(WriteError::Timeout)
     );
 }

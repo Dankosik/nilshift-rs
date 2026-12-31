@@ -66,10 +66,9 @@ async fn one_shot_release_uses_a_verified_session_and_rechecks_on_restart() {
                     .map_err(|error| error.to_string())
             },
             |session, _| async {
-                let applied = plan
-                    .run(session, deadline)
-                    .await
-                    .map_err(|error| proc::ServeError::Failed(error.to_string()))?;
+                let applied = plan.run(session, deadline).await.map_err(|error| {
+                    proc::ServeError::FailedWithHandlersDrained(error.to_string())
+                })?;
                 assert_eq!(applied, expected);
                 Ok(())
             },

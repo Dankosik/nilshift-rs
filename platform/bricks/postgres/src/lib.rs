@@ -147,12 +147,12 @@ impl Config<'_> {
         if self.database != owner {
             return Err(Error::Config("database"));
         }
-        let purpose = pool.map(|(purpose, _)| purpose);
-        let role = match purpose {
-            Some(Purpose::Application | Purpose::AuthoritativeRead) => "app",
-            Some(Purpose::Worker) => "worker",
-            Some(Purpose::Webhook) => "webhook",
-            None => "migrator",
+        let (role, mode) = match pool.map(|(purpose, _)| purpose) {
+            Some(Purpose::Application) => ("app", SessionMode::Writable),
+            Some(Purpose::AuthoritativeRead) => ("app", SessionMode::ReadOnlyAllowed),
+            Some(Purpose::Worker) => ("worker", SessionMode::Writable),
+            Some(Purpose::Webhook) => ("webhook", SessionMode::Writable),
+            None => ("migrator", SessionMode::Migrator),
         };
         let login = format!("{owner}_{role}");
         if self.user != login {
@@ -167,7 +167,7 @@ impl Config<'_> {
         if pool.is_some_and(|(_, limit)| !(1..(1 << 18)).contains(&limit)) {
             return Err(Error::Config("max_connections"));
         }
-        let migration = pool.is_none();
+        let migration = matches!(mode, SessionMode::Migrator);
         let t = self.timeouts;
         let connect = millis("connect_ms", t.connect_ms, 500, 60_000)?;
         let lock = millis(
@@ -182,12 +182,16 @@ impl Config<'_> {
             if migration { 5000 } else { 250 },
             300_000,
         )?;
-        let idle = millis(
-            "idle_in_transaction_ms",
-            t.idle_in_transaction_ms,
-            2000,
-            300_000,
-        )?;
+        let idle = if migration && t.idle_in_transaction_ms == 0 {
+            None
+        } else {
+            Some(millis(
+                "idle_in_transaction_ms",
+                t.idle_in_transaction_ms,
+                2000,
+                300_000,
+            )?)
+        };
         let mut options = PgConnectOptions::new_without_pgpass()
             .host(&self.address.ip().to_string())
             .port(self.address.port())
@@ -198,7 +202,7 @@ impl Config<'_> {
             .ssl_root_cert_from_pem(self.roots.into_pem())
             .disable_statement_logging()
             .options([("lock_timeout", lock), ("statement_timeout", statement)]);
-        if !migration || t.idle_in_transaction_ms != 0 {
+        if let Some(idle) = idle {
             options = options.options([("idle_in_transaction_session_timeout", idle)]);
         }
         Ok(Target {
@@ -207,8 +211,7 @@ impl Config<'_> {
             session: Session {
                 database: owner.into(),
                 login,
-                migration,
-                allow_read_only: matches!(purpose, Some(Purpose::AuthoritativeRead)),
+                mode,
             },
         })
     }
@@ -239,13 +242,13 @@ pub async fn check_access(
         let mut tx = conn.begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ")
             .await.map_err(classify)?;
         active(deadline, cancel)?;
-        let primary: bool = sqlx::query_scalar(
+        let target_supports_access: bool = sqlx::query_scalar(
             "SELECT NOT pg_is_in_recovery() AND ($1 OR NOT current_setting('transaction_read_only')::boolean)"
         )
         .bind(matches!(access, Access::Read))
         .fetch_one(&mut *tx)
         .await.map_err(classify)?;
-        if !primary {
+        if !target_supports_access {
             return Err(Error::Target);
         }
         active(deadline, cancel)?;
@@ -315,17 +318,28 @@ struct Target {
 struct Session {
     database: String,
     login: String,
-    migration: bool,
-    allow_read_only: bool,
+    mode: SessionMode,
+}
+
+#[derive(Clone, Copy)]
+enum SessionMode {
+    Writable,
+    ReadOnlyAllowed,
+    Migrator,
 }
 
 impl Session {
     async fn verify(&self, conn: &mut PgConnection) -> Result<(), Error> {
+        let (migration, allow_read_only) = match self.mode {
+            SessionMode::Writable => (false, false),
+            SessionMode::ReadOnlyAllowed => (false, true),
+            SessionMode::Migrator => (true, false),
+        };
         let check = sqlx::query_scalar::<_, bool>(include_str!("session.sql"))
             .bind(&self.database)
             .bind(&self.login)
-            .bind(self.migration)
-            .bind(self.allow_read_only)
+            .bind(migration)
+            .bind(allow_read_only)
             .fetch_one(conn);
         let valid = timeout(Duration::from_millis(250), check)
             .await

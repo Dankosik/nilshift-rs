@@ -49,8 +49,6 @@ enum StartupFailure {
     AddressFailed,
     #[cfg(feature = "tls")]
     InvalidIdentity,
-    #[cfg(feature = "otlp")]
-    InvalidTrust,
 }
 
 impl StartupFailure {
@@ -60,7 +58,7 @@ impl StartupFailure {
 
         match error {
             ExportError::Endpoint => config::Error::invalid(config::Otlp::ENDPOINT_FIELD).into(),
-            ExportError::Trust => Self::InvalidTrust,
+            ExportError::Trust => config::Error::invalid_trust(config::Otlp::CA_FILE_FIELD).into(),
             ExportError::Initialization => Self::OtlpInitFailed,
         }
     }
@@ -86,8 +84,6 @@ impl StartupFailure {
             Self::AddressFailed => ("address_failed", config::Server::LISTEN_FIELD),
             #[cfg(feature = "tls")]
             Self::InvalidIdentity => ("invalid_identity", config::Transport::SECTION_FIELD),
-            #[cfg(feature = "otlp")]
-            Self::InvalidTrust => ("invalid_trust", config::Otlp::CA_FILE_FIELD),
         }
     }
 }

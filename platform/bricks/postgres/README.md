@@ -23,6 +23,14 @@ A failed initial check stops startup. `checkout` reports a rejected replacement
 before SQLx retries it, keeping role drift distinct from pool saturation. The
 rejection belongs to the acquisition that ran the connection hook. Raw SQLx
 acquisition still rejects the backend but may retry until timeout.
+
+SQLx 0.9.1 closes a connection when `after_connect` fails and backs off
+before retrying. The pool future can still be pending after the rejection,
+so its eventual error can hide the reason. The hook records the refusal in
+`SESSION_REJECTION` scoped to that acquisition. Both `open_pool` and
+`checkout` inspect the slot after each poll, including a pending poll.
+Cancellation and the caller's deadline still take precedence at handoff.
+
 A standby can lag behind a revocation, so every purpose
 requires a primary. The migrator consumes its own `PgConnection` and stops on
 session loss.

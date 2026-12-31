@@ -194,6 +194,34 @@ async fn migration_preserves_server_idle_timeout_and_rejects_schema_drift() {
 }
 
 #[tokio::test]
+async fn migration_applies_an_explicit_idle_timeout_and_rejects_an_excessive_one() {
+    let cancel = CancellationToken::new();
+    let mut cfg = config("ledger_migrator");
+    cfg.timeouts.idle_in_transaction_ms = 300_000;
+    let mut conn = cfg
+        .connect_migrator("ledger", deadline(), &cancel)
+        .await
+        .unwrap();
+    let idle_ms: i32 = sqlx::query_scalar(
+        "SELECT setting::int FROM pg_settings WHERE name = 'idle_in_transaction_session_timeout'",
+    )
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(idle_ms, 300_000);
+    conn.close().await.unwrap();
+
+    let mut cfg = config("ledger_migrator");
+    cfg.timeouts.idle_in_transaction_ms = 300_001;
+    assert_eq!(
+        cfg.connect_migrator("ledger", deadline(), &cancel)
+            .await
+            .unwrap_err(),
+        Error::Config("idle_in_transaction_ms")
+    );
+}
+
+#[tokio::test]
 async fn pool_is_exercised_before_handoff() {
     let cancel = CancellationToken::new();
     let pool = config("ledger_app")

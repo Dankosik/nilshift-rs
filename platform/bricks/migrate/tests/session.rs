@@ -1,12 +1,18 @@
 #![cfg(feature = "integration")]
 
+use futures_util::TryStreamExt;
 use migrate::{Check, Error, File, Plan};
 use sqlx::{
     Connection, Executor, PgConnection,
     postgres::{PgConnectOptions, PgSslMode},
 };
 use std::{env, time::Duration};
-use tokio::time::Instant;
+use tokio::{
+    io::{self, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    time::Instant,
+};
+use tokio_util::codec::LengthDelimitedCodec;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -15,7 +21,10 @@ fn deadline() -> Instant {
 }
 
 async fn connect() -> Result<PgConnection> {
-    let port = env::var("MIGRATE_PORT")?.parse::<u16>()?;
+    connect_on(env::var("MIGRATE_PORT")?.parse()?).await
+}
+
+async fn connect_on(port: u16) -> Result<PgConnection> {
     let password = env::var("MIGRATE_PASSWORD")?;
     if port == 0 || password.is_empty() || env::var_os("PGHOSTADDR").is_some() {
         return Err("expected disposable PostgreSQL on loopback".into());
@@ -221,23 +230,87 @@ async fn reject_wrong_target_or_expired_admission_before_ledger_creation() -> Re
     Ok(())
 }
 
+struct RelayedSession {
+    owner: PgConnection,
+    pid: i32,
+    client: TcpStream,
+    server: TcpStream,
+}
+
+async fn relayed_session() -> Result<RelayedSession> {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let port = listener.local_addr()?.port();
+    let mut handshake = std::pin::pin!(async {
+        let mut owner = connect_on(port).await?;
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut owner)
+            .await?;
+        Result::Ok((owner, pid))
+    });
+    let (mut client, _) = tokio::select! {
+        accepted = listener.accept() => accepted?,
+        result = &mut handshake => {
+            result?;
+            panic!("session opened before relay accepted the connection");
+        }
+    };
+    let db_port = env::var("MIGRATE_PORT")?.parse::<u16>()?;
+    let mut server = TcpStream::connect(("127.0.0.1", db_port)).await?;
+    let (owner, pid) = tokio::select! {
+        result = &mut handshake => result?,
+        result = io::copy_bidirectional(&mut client, &mut server) => panic!("relay closed during startup: {result:?}"),
+    };
+    Ok(RelayedSession {
+        owner,
+        pid,
+        client,
+        server,
+    })
+}
+
 async fn expire_before_commit(
     observer: &mut PgConnection,
     plan: &Plan,
     statement: &str,
 ) -> Result<()> {
-    let mut owner = connect().await?;
-    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-        .fetch_one(&mut owner)
-        .await?;
+    let RelayedSession {
+        owner,
+        pid,
+        mut client,
+        mut server,
+    } = tokio::time::timeout_at(deadline(), relayed_session()).await??;
+    let (mut requests, mut replies) = client.split();
+    let (from_db, mut to_db) = server.split();
+    let mut messages = LengthDelimitedCodec::builder()
+        .length_field_offset(1)
+        .length_adjustment(1)
+        .num_skip(0)
+        .new_read(from_db);
+    let mut forward = std::pin::pin!(async {
+        io::copy(&mut requests, &mut to_db).await?;
+        to_db.shutdown().await
+    });
     let until = deadline();
     let mut run = std::pin::pin!(plan.run(owner, until));
     tokio::time::timeout_at(until, async {
+        let mut response = Vec::new();
+        let mut command_complete = false;
         loop {
-            tokio::select! {
-                biased;
+            let message = tokio::select! {
                 result = &mut run => panic!("missed {statement} before commit: {result:?}"),
-                () = std::future::ready(()) => (),
+                result = &mut forward => panic!("client closed: {result:?}"),
+                result = messages.try_next() => result?.expect("server closed before commit"),
+            };
+            response.extend_from_slice(&message);
+            command_complete |= message[0] == b'C';
+            if message[0] != b'Z' {
+                continue;
+            }
+            replies.write_all(&response).await?;
+            response.clear();
+            let executed = std::mem::take(&mut command_complete);
+            if !executed || message.last() != Some(&b'T') {
+                continue;
             }
             if sqlx::query_scalar::<_, bool>(
                 "SELECT EXISTS (SELECT FROM pg_stat_activity
@@ -259,6 +332,7 @@ async fn expire_before_commit(
     tokio::time::resume();
     let err = run.await.unwrap_err();
     assert_eq!((err.applied, err.reason), (0, Error::Deadline));
+    tokio::time::timeout_at(deadline(), &mut forward).await??;
     tokio::time::timeout_at(
         deadline(),
         sqlx::query("SELECT pg_advisory_xact_lock(4097083626)").execute(observer),
@@ -492,6 +566,32 @@ async fn journal_read_revoked_during_migration_fails_after_commit() -> Result<()
 }
 
 #[tokio::test]
+async fn release_reports_the_first_failing_check_in_plan_order_on_every_run() -> Result<()> {
+    reset().await?.close().await?;
+    let first = Check {
+        name: "items.z",
+        sql: "SELECT false",
+    };
+    let second = Check {
+        name: "items.a",
+        sql: "SELECT false",
+    };
+    let plan = Plan::new("migrate", &[INITIAL], &[CHECK, first, second])?;
+    assert_eq!(
+        plan.check_names().collect::<Vec<_>>(),
+        ["app_indexes", "items.primary_key", "items.z", "items.a"]
+    );
+    for applied in [1, 0] {
+        let err = plan.run(connect().await?, deadline()).await.unwrap_err();
+        assert_eq!(
+            (err.applied, err.reason),
+            (applied, Error::Postcondition("items.z"))
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn checks_require_one_read_only_true_and_redact_errors_on_failure() -> Result<()> {
     let mut observer = reset().await?;
     for (index, sql) in [
@@ -553,7 +653,11 @@ async fn invalid_index_stops_the_plan_until_repaired() -> Result<()> {
     observer
         .execute("DROP INDEX CONCURRENTLY app.unique_label")
         .await?;
-    let applied = Plan::new("migrate", &[INITIAL, POPULATE], &[CHECK])?;
+    let failing_check = Check {
+        name: "items.after_indexes",
+        sql: "SELECT false",
+    };
+    let applied = Plan::new("migrate", &[INITIAL, POPULATE], &[failing_check])?;
     let err = applied
         .run_with_queue(connect().await?, deadline(), async |conn| {
             let err = conn.execute(index.sql).await.unwrap_err();

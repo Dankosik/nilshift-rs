@@ -43,7 +43,7 @@ pub enum Rejected {
 }
 
 pub enum ServeError<E> {
-    Failed(E),
+    FailedWithHandlersDrained(E),
     DrainTimeout(E),
 }
 
@@ -127,11 +127,18 @@ where
         cleanup: Vec::new(),
     };
     let mut stop = pin!(stop.map(|at| at.min(Instant::now())));
+    let check_startup = |stopped_at: Option<Instant>| {
+        if stopped_at.is_some() {
+            Err(Cause::Cancelled)
+        } else if Instant::now() >= limits.startup {
+            Err(Cause::StartupTimeout)
+        } else {
+            Ok(())
+        }
+    };
     let mut stopped_at = stop.as_mut().now_or_never();
-    let startup = if stopped_at.is_some() {
-        Err(Cause::Cancelled)
-    } else if Instant::now() >= limits.startup {
-        Err(Cause::StartupTimeout)
+    let startup = if let Err(cause) = check_startup(stopped_at) {
+        Err(cause)
     } else {
         tokio::select! {
             biased;
@@ -140,13 +147,7 @@ where
                 Ok(Err(error)) => Err(Cause::Startup(error)),
                 Ok(Ok(ready)) => {
                     stopped_at = stop.as_mut().now_or_never();
-                    if stopped_at.is_some() {
-                        Err(Cause::Cancelled)
-                    } else if Instant::now() >= limits.startup {
-                        Err(Cause::StartupTimeout)
-                    } else {
-                        Ok(ready)
-                    }
+                    check_startup(stopped_at).map(|()| ready)
                 }
             },
             at = &mut stop => {
@@ -266,7 +267,9 @@ where
                 cause = Some(Cause::Running(error));
                 return Err(Shutdown::DrainTimeout);
             }
-            Ok(Err(ServeError::Failed(error))) => cause = Some(Cause::Running(error)),
+            Ok(Err(ServeError::FailedWithHandlersDrained(error))) => {
+                cause = Some(Cause::Running(error));
+            }
             Ok(Ok(())) => {}
         }
         while let Some(UserFailed) = users.recv().await {

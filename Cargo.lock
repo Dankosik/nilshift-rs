@@ -1207,6 +1207,7 @@ dependencies = [
  "futures-util",
  "sqlx",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]
@@ -2612,6 +2613,7 @@ dependencies = [
  "futures-core",
  "futures-sink",
  "futures-util",
+ "libc",
  "pin-project-lite",
  "tokio",
 ]

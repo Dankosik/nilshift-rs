@@ -30,11 +30,17 @@ for the caller and redacts their payloads in debug output.
   the entire task, including its time waiting to run. `Full` and `Stopped`
   both refuse the work before spawning. Saturation leaves `is_open()` true.
   The task owns reporting uncertain outcomes even if the reply is lost.
+  The slot is a channel permit. After admission closes, the receiver waits
+  for outstanding permits. Each task drops its strong reference to `Scope`
+  before releasing the permit or using it to report `UserFailed`. This
+  ensures a completed drain leaves no task holding the scope.
 - On a stop signal, a user panic or serving completion, the owner closes
   admission and wakes `stopping()` waiters. The transport must withdraw
   readiness and finish its admitted callers under the same drain deadline.
   Use `ServeError::DrainTimeout` when handlers might still be running.
-  `ServeError::Failed` means transport users have finished.
+  Return `ServeError::FailedWithHandlersDrained` only when no transport
+  handlers remain. This also covers a failed one-shot command.
+  The process still waits for tasks admitted through `Admission::spawn`.
 - For an existing worker started during preparation, get
   `scope.stopping()` before spawning and register its join with
   `scope.on_drain`. Each external task must own its client handles, for
@@ -71,12 +77,18 @@ parent deadline less 50 ms for its caller. Use
 A missing parent applies only the cap. A missing result means skip
 dispatch. Pass the resulting instant to the operation.
 
-Validate a `budget::Write` against the request timeout before opening
-resources. The default profile allows 1,350 ms for an operation, 50 ms
-for acquisition, a 10 ms slow acquisition threshold and 550 ms for commit.
-A request must leave positive work time beyond both the minimum request
-and the commit plus caller reserve. The default requires more than 600 ms.
-Transaction supervision and the decision to retry belong to the write
-owner.
+Call `budget::Write::validate_request_timeout` before opening resources.
+The default profile allows 1,350 ms for an operation, 50 ms for acquisition,
+a 10 ms slow acquisition threshold and 550 ms for commit.
+
+- `request_timeout_floor()` is the larger of `minimum_request` and the commit
+  reserve plus 50 ms for the caller. A request must exceed this floor to
+  leave time for work. With defaults, 600 ms fails and 601 ms passes.
+- `full_write_budget()` adds the caller reserve to the full operation
+  timeout, giving 1,400 ms by default. The floor calculation calls this
+  method to check for overflow. The commit reserve must be smaller than
+  the operation timeout, so adding the caller reserve to it is safe too.
+
+The write owner supervises the transaction and decides whether to retry.
 
 Run `cargo test --locked -p proc` for the public contracts.

@@ -52,7 +52,7 @@ impl Default for Write {
 }
 
 impl Write {
-    pub fn full_reserve(&self) -> Result<Duration, WriteError> {
+    pub fn full_write_budget(&self) -> Result<Duration, WriteError> {
         if self.acquire_timeout.is_zero() {
             return Err(WriteError::AcquireTimeout);
         }
@@ -70,13 +70,14 @@ impl Write {
             .ok_or(WriteError::Timeout)
     }
 
-    pub fn reserve(&self) -> Result<Duration, WriteError> {
-        self.full_reserve()?;
+    pub fn request_timeout_floor(&self) -> Result<Duration, WriteError> {
+        self.full_write_budget()?;
         Ok((self.commit_reserve + CALLER_RESERVE).max(self.minimum_request))
     }
 
-    pub fn validate_timeout(&self, request: Duration) -> Result<(), WriteError> {
-        if request <= self.reserve()? || Instant::now().checked_add(request).is_none() {
+    pub fn validate_request_timeout(&self, request: Duration) -> Result<(), WriteError> {
+        if request <= self.request_timeout_floor()? || Instant::now().checked_add(request).is_none()
+        {
             return Err(WriteError::RequestTimeout);
         }
         Ok(())

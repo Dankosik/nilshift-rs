@@ -69,7 +69,7 @@ impl fmt::Display for Failure {
 impl std::error::Error for Failure {}
 
 impl Error {
-    fn database(self, err: sqlx::Error) -> Self {
+    fn or_session_failure(self, err: sqlx::Error) -> Self {
         match err {
             sqlx::Error::Io(_) | sqlx::Error::Tls(_) | sqlx::Error::Protocol(_) => Self::Session,
             sqlx::Error::Database(err)
@@ -114,19 +114,21 @@ impl Plan {
         {
             return Err(Error::Sources);
         }
-        let mut names = BTreeSet::from([INDEXES.name]);
-        for check in checks {
+        let mut names = BTreeSet::new();
+        let mut final_checks = Vec::with_capacity(checks.len() + 1);
+        for check in std::iter::once(INDEXES).chain(checks.iter().copied()) {
             if !check.name.split('.').all(identifier)
                 || !names.insert(check.name)
                 || check.sql.trim().is_empty()
             {
                 return Err(Error::Sources);
             }
+            final_checks.push(check);
         }
         Ok(Self {
             owner,
             files,
-            checks: checks.to_vec(),
+            checks: final_checks,
         })
     }
 
@@ -135,7 +137,7 @@ impl Plan {
     }
 
     pub fn check_names(&self) -> impl Iterator<Item = &'static str> {
-        std::iter::once(INDEXES.name).chain(self.checks.iter().map(|check| check.name))
+        self.checks.iter().map(|check| check.name)
     }
 
     pub async fn run(&self, conn: PgConnection, deadline: Instant) -> Result<usize, Failure> {
@@ -151,27 +153,18 @@ impl Plan {
         let mut applied = 0;
         let result = timeout_at(deadline, async {
             let pid = lock(&mut conn, self.owner, deadline).await?;
-            let prefix = history::prepare(&mut conn, &self.files, deadline).await?;
+            let pending = history::prepare(&mut conn, &self.files, deadline).await?;
             INDEXES.verify(&mut conn).await?;
             admit(deadline)?;
             upgrade(&mut conn)
                 .await
-                .map_err(|err| Error::Queue.database(err))?;
+                .map_err(|err| Error::Queue.or_session_failure(err))?;
             verify_lock(&mut conn, pid).await?;
-            for file in &self.files[prefix..] {
+            for file in pending {
                 history::apply(&mut conn, file, pid, deadline).await?;
                 applied += 1;
             }
-            let mut tx = conn
-                .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
-                .await
-                .map_err(|_| Error::Session)?;
-            history::verify(&mut tx, &self.files).await?;
-            INDEXES.verify(&mut tx).await?;
-            for check in &self.checks {
-                check.verify(&mut tx).await?;
-            }
-            tx.rollback().await.map_err(|_| Error::Session)?;
+            self.verify_release(&mut conn).await?;
             let unlocked: bool = sqlx::query_scalar("SELECT pg_advisory_unlock($1)")
                 .bind(LOCK)
                 .fetch_one(&mut conn)
@@ -187,6 +180,18 @@ impl Plan {
         result
             .map(|()| applied)
             .map_err(|reason| Failure { applied, reason })
+    }
+
+    async fn verify_release(&self, conn: &mut PgConnection) -> Result<(), Error> {
+        let mut tx = conn
+            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .await
+            .map_err(|_| Error::Session)?;
+        history::verify(&mut tx, &self.files).await?;
+        for check in &self.checks {
+            check.verify(&mut tx).await?;
+        }
+        tx.rollback().await.map_err(|_| Error::Session)
     }
 }
 
@@ -242,15 +247,16 @@ impl Check {
         let row = rows
             .try_next()
             .await
-            .map_err(|err| failed.database(err))?
+            .map_err(|err| failed.or_session_failure(err))?
             .ok_or(failed)?;
-        if row.len() != 1
-            || !row.try_get::<bool, _>(0).map_err(|_| failed)?
-            || rows
-                .try_next()
-                .await
-                .map_err(|err| failed.database(err))?
-                .is_some()
+        if row.len() != 1 || !row.try_get::<bool, _>(0).map_err(|_| failed)? {
+            return Err(failed);
+        }
+        if rows
+            .try_next()
+            .await
+            .map_err(|err| failed.or_session_failure(err))?
+            .is_some()
         {
             return Err(failed);
         }

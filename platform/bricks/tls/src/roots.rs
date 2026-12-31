@@ -42,16 +42,16 @@ pub fn load_roots(path: &Path, field: &'static str) -> Result<Roots, Error> {
         return Err(Error::invalid_trust(field));
     }
     let bytes = read_regular_file(path, BUNDLE_BYTES, field)?;
-    parse(&bytes, Trust::Explicit).map_err(|_| Error::invalid_trust(field))
+    parse(&bytes, Trust::ExplicitAnchors).map_err(|_| Error::invalid_trust(field))
 }
 
 pub fn ca_roots(bytes: &[u8]) -> Result<RootCertStore, InvalidTrust> {
-    parse(bytes, Trust::CurrentCa).map(Roots::into_store)
+    parse(bytes, Trust::CaOnly).map(Roots::into_store)
 }
 
 enum Trust {
-    Explicit,
-    CurrentCa,
+    ExplicitAnchors,
+    CaOnly,
 }
 
 fn parse(input: &[u8], trust: Trust) -> Result<Roots, InvalidTrust> {
@@ -59,10 +59,13 @@ fn parse(input: &[u8], trust: Trust) -> Result<Roots, InvalidTrust> {
     let mut store = RootCertStore::empty();
     for block in crate::pem_sections(input).map_err(|_| InvalidTrust)? {
         let section = pem::parse(block).map_err(|_| InvalidTrust)?;
-        if matches!(trust, Trust::Explicit) && section.tag() != "CERTIFICATE" {
-            continue;
+        if section.tag() != "CERTIFICATE" {
+            match trust {
+                Trust::ExplicitAnchors => continue,
+                Trust::CaOnly => return Err(InvalidTrust),
+            }
         }
-        if section.tag() != "CERTIFICATE" || section.headers().iter().next().is_some() {
+        if section.headers().iter().next().is_some() {
             return Err(InvalidTrust);
         }
         let Ok(([], cert)) = parse_x509_certificate(section.contents()) else {
@@ -84,8 +87,11 @@ fn parse(input: &[u8], trust: Trust) -> Result<Roots, InvalidTrust> {
             {
                 return Err(InvalidTrust);
             }
-        } else if matches!(trust, Trust::CurrentCa) {
-            return Err(InvalidTrust);
+        } else {
+            match trust {
+                Trust::ExplicitAnchors => {}
+                Trust::CaOnly => return Err(InvalidTrust),
+            }
         }
         store
             .add(CertificateDer::from(section.contents()))

@@ -7,7 +7,10 @@ use std::{
 
 use serde::{Deserialize, Deserializer, de::DeserializeOwned};
 
-use crate::{Error, decode_section, parse_document, read_document, settings::Setting};
+use crate::{
+    Error,
+    settings::{NamedStructsDeserializer, decode_section, parse_document, read_document},
+};
 
 const CONFIG_BYTES: usize = 64 * 1024;
 const PRODUCT_FIELD: &str = "product";
@@ -130,7 +133,7 @@ struct Telemetry {
 
 fn load_config<P>(
     path: &Path,
-    decode_product: impl FnOnce(Option<Setting<'_>>) -> Result<P, Error>,
+    decode_product: impl FnOnce(Option<NamedStructsDeserializer<'_>>) -> Result<P, Error>,
 ) -> Result<Config<P>, Error> {
     let input = read_document(path, CONFIG_BYTES)?;
     let mut document = parse_document(&input)?;
@@ -159,7 +162,7 @@ fn load_config<P>(
         transport: decode_section(transport, Transport::SECTION_FIELD)?,
         shutdown: decode_section(shutdown, SHUTDOWN_FIELD)?,
         otlp,
-        product: decode_product(product_table.map(Setting))?,
+        product: decode_product(product_table.map(NamedStructsDeserializer))?,
     };
     config.validate()?;
     Ok(config)

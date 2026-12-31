@@ -1,4 +1,4 @@
-use crate::{Error, admit};
+use crate::{Error, admit, lock::MigrationLock};
 use futures_util::TryStreamExt;
 use sqlx::{
     Connection, Executor, PgConnection,
@@ -63,22 +63,20 @@ async fn pending_files<'a>(
     if !initialized {
         return Err(Error::History);
     }
-    let mut rows = sqlx::query_as::<_, (i64, bool, String, Vec<u8>)>(
+    type HistoryRow = (Option<i64>, Option<bool>, Option<String>, Option<Vec<u8>>);
+    let mut rows = sqlx::query_as::<_, HistoryRow>(
         "SELECT v.version, m.success, m.description, m.checksum
          FROM migrations.applied_versions v FULL JOIN migrations._sqlx_migrations m USING (version)
          WHERE v.version IS DISTINCT FROM 0 OR m.version IS NOT NULL
          ORDER BY v.position",
     )
     .fetch(conn);
-    while let Some((version, success, filename, checksum)) =
-        rows.try_next().await.map_err(history)?
-    {
+    while let Some(row) = rows.try_next().await.map_err(history)? {
+        let (Some(version), Some(true), Some(filename), Some(checksum)) = row else {
+            return Err(Error::History);
+        };
         let (file, rest) = remaining.split_first().ok_or(Error::History)?;
-        if version != file.version
-            || !success
-            || filename != file.description
-            || checksum != file.checksum
-        {
+        if version != file.version || filename != file.description || checksum != file.checksum {
             return Err(Error::History);
         }
         remaining = rest;
@@ -89,7 +87,7 @@ async fn pending_files<'a>(
 pub(super) async fn apply(
     conn: &mut PgConnection,
     file: &Migration,
-    pid: i32,
+    lock: &MigrationLock,
     deadline: Instant,
 ) -> Result<(), Error> {
     admit(deadline)?;
@@ -110,7 +108,7 @@ pub(super) async fn apply(
         .execute(&mut *tx)
         .await
         .map_err(history)?;
-    super::verify_lock(&mut tx, pid).await?;
+    lock.verify(&mut tx).await?;
     admit(deadline)?;
     tx.commit()
         .await

@@ -1,13 +1,15 @@
 mod history;
+mod lock;
 
 use futures_util::TryStreamExt;
+use lock::MigrationLock;
 use sqlx::{
     Connection, PgConnection, Row, SqlSafeStr,
     migrate::{Migration, MigrationType},
     postgres::{PgDatabaseError, PgSeverity},
 };
-use std::{collections::BTreeSet, fmt, time::Duration};
-use tokio::time::{Instant, sleep, timeout_at};
+use std::{collections::BTreeSet, fmt};
+use tokio::time::{Instant, timeout_at};
 
 #[derive(Clone, Copy)]
 pub struct File {
@@ -86,8 +88,6 @@ impl Error {
     }
 }
 
-const LOCK: i64 = 4_097_083_626;
-
 const INDEXES: Check = Check {
     name: "app_indexes",
     sql: "SELECT NOT EXISTS (
@@ -152,27 +152,20 @@ impl Plan {
     ) -> Result<usize, Failure> {
         let mut applied = 0;
         let result = timeout_at(deadline, async {
-            let pid = lock(&mut conn, self.owner, deadline).await?;
+            let lock = MigrationLock::acquire(&mut conn, self.owner, deadline).await?;
             let pending = history::prepare(&mut conn, &self.files, deadline).await?;
             INDEXES.verify(&mut conn).await?;
             admit(deadline)?;
             upgrade(&mut conn)
                 .await
                 .map_err(|err| Error::Queue.or_session_failure(err))?;
-            verify_lock(&mut conn, pid).await?;
+            lock.verify(&mut conn).await?;
             for file in pending {
-                history::apply(&mut conn, file, pid, deadline).await?;
+                history::apply(&mut conn, file, &lock, deadline).await?;
                 applied += 1;
             }
             self.verify_release(&mut conn).await?;
-            let unlocked: bool = sqlx::query_scalar("SELECT pg_advisory_unlock($1)")
-                .bind(LOCK)
-                .fetch_one(&mut conn)
-                .await
-                .map_err(|_| Error::Session)?;
-            if !unlocked {
-                return Err(Error::Session);
-            }
+            lock.release(&mut conn).await?;
             conn.close().await.map_err(|_| Error::Session)
         })
         .await
@@ -200,44 +193,6 @@ fn admit(deadline: Instant) -> Result<(), Error> {
         return Err(Error::Deadline);
     }
     Ok(())
-}
-
-async fn lock(conn: &mut PgConnection, owner: &str, deadline: Instant) -> Result<i32, Error> {
-    loop {
-        admit(deadline)?;
-        let (pid, acquired): (i32, bool) =
-            sqlx::query_as(
-                "SELECT pg_backend_pid(), pg_try_advisory_lock($1)
-                 WHERE current_database()::text = $2 AND session_user::text = $2 || '_migrator'
-                   AND current_user = session_user AND current_setting('search_path') = 'app, pg_temp'
-                   AND current_schemas(false) = ARRAY['app']::name[]
-                   AND NOT pg_is_in_recovery() AND NOT current_setting('transaction_read_only')::boolean"
-            )
-                .bind(LOCK)
-                .bind(owner)
-                .fetch_one(&mut *conn)
-                .await
-                .map_err(|_| Error::Session)?;
-        if acquired {
-            return Ok(pid);
-        }
-        sleep(Duration::from_secs(1)).await;
-    }
-}
-
-async fn verify_lock(conn: &mut PgConnection, pid: i32) -> Result<(), Error> {
-    let held: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT FROM pg_catalog.pg_locks
-            WHERE pid = pg_backend_pid() AND pid = $1 AND locktype = 'advisory'
-            AND classid = 0 AND objid::bigint = $2 AND objsubid = 1
-            AND mode = 'ExclusiveLock' AND granted)",
-    )
-    .bind(pid)
-    .bind(LOCK)
-    .fetch_one(conn)
-    .await
-    .map_err(|_| Error::Session)?;
-    held.then_some(()).ok_or(Error::Session)
 }
 
 impl Check {

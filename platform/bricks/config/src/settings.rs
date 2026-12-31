@@ -1,5 +1,7 @@
+use std::path::Path;
+
 use serde::de::{
-    Deserializer, IntoDeserializer, Visitor,
+    DeserializeOwned, Deserializer, IntoDeserializer, Visitor,
     value::{MapAccessDeserializer, MapDeserializer, SeqDeserializer},
 };
 use toml::{
@@ -7,9 +9,50 @@ use toml::{
     de::{DeString, DeTable, DeValue},
 };
 
-pub(super) struct Setting<'de>(pub(super) Spanned<DeValue<'de>>);
+use crate::{Error, ErrorClass, read_regular_file};
 
-impl<'de> IntoDeserializer<'de, toml::de::Error> for Setting<'de> {
+const CONFIG_FILE_FIELD: &str = "file";
+const SETTINGS_BYTES: usize = 1 << 20;
+
+pub fn load_settings<T: DeserializeOwned>(path: &Path) -> Result<T, Error> {
+    let input = read_document(path, SETTINGS_BYTES)?;
+    let table = parse_document(&input)?;
+    let value = Spanned::new(table.span(), DeValue::Table(table.into_inner()));
+    decode_section(NamedStructsDeserializer(value), "document")
+}
+
+pub(super) fn read_document(path: &Path, limit: usize) -> Result<String, Error> {
+    let bytes = read_regular_file(path, limit, CONFIG_FILE_FIELD)?;
+    String::from_utf8(bytes).map_err(|_| Error {
+        class: ErrorClass::InvalidUtf8,
+        field: CONFIG_FILE_FIELD,
+    })
+}
+
+pub(super) fn parse_document(input: &str) -> Result<Spanned<DeTable<'_>>, Error> {
+    let table = DeTable::parse(input).map_err(|_| Error::invalid("document"))?;
+    if table.get_ref().is_empty() {
+        return Err(Error::invalid("document"));
+    }
+    Ok(table)
+}
+
+pub(super) fn decode_section<'de, T: DeserializeOwned>(
+    deserializer: impl Deserializer<'de>,
+    field: &'static str,
+) -> Result<T, Error> {
+    let mut ignored = false;
+    let settings = serde_ignored::deserialize(deserializer, |_| ignored = true)
+        .map_err(|_| Error::invalid(field))?;
+    if ignored {
+        return Err(Error::invalid(field));
+    }
+    Ok(settings)
+}
+
+pub(super) struct NamedStructsDeserializer<'de>(pub(super) Spanned<DeValue<'de>>);
+
+impl<'de> IntoDeserializer<'de, toml::de::Error> for NamedStructsDeserializer<'de> {
     type Deserializer = Self;
 
     fn into_deserializer(self) -> Self {
@@ -17,13 +60,15 @@ impl<'de> IntoDeserializer<'de, toml::de::Error> for Setting<'de> {
     }
 }
 
-fn entries<'de>(table: DeTable<'de>) -> impl Iterator<Item = (DeString<'de>, Setting<'de>)> {
+fn entries<'de>(
+    table: DeTable<'de>,
+) -> impl Iterator<Item = (DeString<'de>, NamedStructsDeserializer<'de>)> {
     table
         .into_iter()
-        .map(|(key, value)| (key.into_inner(), Setting(value)))
+        .map(|(key, value)| (key.into_inner(), NamedStructsDeserializer(value)))
 }
 
-impl<'de> Deserializer<'de> for Setting<'de> {
+impl<'de> Deserializer<'de> for NamedStructsDeserializer<'de> {
     type Error = toml::de::Error;
 
     fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
@@ -31,7 +76,8 @@ impl<'de> Deserializer<'de> for Setting<'de> {
         match self.0.into_inner() {
             DeValue::Table(table) => MapDeserializer::new(entries(table)).deserialize_any(visitor),
             DeValue::Array(values) => {
-                SeqDeserializer::new(values.into_iter().map(Setting)).deserialize_any(visitor)
+                SeqDeserializer::new(values.into_iter().map(NamedStructsDeserializer))
+                    .deserialize_any(visitor)
             }
             scalar => Spanned::new(span, scalar)
                 .into_deserializer()

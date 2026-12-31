@@ -167,31 +167,7 @@ impl Config<'_> {
         if pool.is_some_and(|(_, limit)| !(1..(1 << 18)).contains(&limit)) {
             return Err(Error::Config("max_connections"));
         }
-        let migration = matches!(mode, SessionMode::Migrator);
-        let t = self.timeouts;
-        let connect = millis("connect_ms", t.connect_ms, 500, 60_000)?;
-        let lock = millis(
-            "lock_ms",
-            t.lock_ms,
-            if migration { 25 } else { 75 },
-            60_000,
-        )?;
-        let statement = millis(
-            "statement_ms",
-            t.statement_ms,
-            if migration { 5000 } else { 250 },
-            300_000,
-        )?;
-        let idle = if migration && t.idle_in_transaction_ms == 0 {
-            None
-        } else {
-            Some(millis(
-                "idle_in_transaction_ms",
-                t.idle_in_transaction_ms,
-                2000,
-                300_000,
-            )?)
-        };
+        let timeouts = self.timeouts.resolve(mode)?;
         let mut options = PgConnectOptions::new_without_pgpass()
             .host(&self.address.ip().to_string())
             .port(self.address.port())
@@ -201,13 +177,16 @@ impl Config<'_> {
             .ssl_mode(PgSslMode::VerifyFull)
             .ssl_root_cert_from_pem(self.roots.into_pem())
             .disable_statement_logging()
-            .options([("lock_timeout", lock), ("statement_timeout", statement)]);
-        if let Some(idle) = idle {
+            .options([
+                ("lock_timeout", timeouts.lock_ms),
+                ("statement_timeout", timeouts.statement_ms),
+            ]);
+        if let Some(idle) = timeouts.idle_ms {
             options = options.options([("idle_in_transaction_session_timeout", idle)]);
         }
         Ok(Target {
             options,
-            connect: Duration::from_millis(connect.into()),
+            connect: timeouts.connect,
             session: Session {
                 database: owner.into(),
                 login,
@@ -346,6 +325,40 @@ impl Session {
             .map_err(|_| Error::Timeout)?
             .map_err(classify)?;
         valid.then_some(()).ok_or(Error::Target)
+    }
+}
+
+struct ResolvedTimeouts {
+    connect: Duration,
+    lock_ms: u32,
+    statement_ms: u32,
+    idle_ms: Option<u32>,
+}
+
+impl Timeouts {
+    fn resolve(self, mode: SessionMode) -> Result<ResolvedTimeouts, Error> {
+        let (lock_default, statement_default, idle_default) = match mode {
+            SessionMode::Writable | SessionMode::ReadOnlyAllowed => (75, 250, Some(2000)),
+            SessionMode::Migrator => (25, 5000, None),
+        };
+        let connect_ms = millis("connect_ms", self.connect_ms, 500, 60_000)?;
+        let lock_ms = millis("lock_ms", self.lock_ms, lock_default, 60_000)?;
+        let statement_ms = millis(
+            "statement_ms",
+            self.statement_ms,
+            statement_default,
+            300_000,
+        )?;
+        let idle_ms = match self.idle_in_transaction_ms {
+            0 => idle_default,
+            value => Some(millis("idle_in_transaction_ms", value, 0, 300_000)?),
+        };
+        Ok(ResolvedTimeouts {
+            connect: Duration::from_millis(connect_ms.into()),
+            lock_ms,
+            statement_ms,
+            idle_ms,
+        })
     }
 }
 

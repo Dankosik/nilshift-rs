@@ -185,6 +185,23 @@ async fn damaged_history_stops_before_queue_and_sql_until_operator_restore() -> 
 }
 
 #[tokio::test]
+async fn a_checksum_without_an_ordered_version_blocks_a_noop_release() -> Result<()> {
+    let mut observer = reset().await?;
+    let plan = Plan::new("migrate", &[INITIAL], &[CHECK])?;
+    assert_eq!(plan.run(connect().await?, deadline()).await?, 1);
+    observer
+        .execute("DELETE FROM migrations.applied_versions WHERE version = 1")
+        .await?;
+    let err = plan.run(connect().await?, deadline()).await.unwrap_err();
+    assert_eq!((err.applied, err.reason), (0, Error::History));
+    observer
+        .execute("INSERT INTO migrations.applied_versions (version) VALUES (1)")
+        .await?;
+    assert_eq!(plan.run(connect().await?, deadline()).await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
 async fn cleared_or_missing_journals_are_not_a_fresh_install() -> Result<()> {
     let mut observer = reset().await?;
     let plan = Plan::new("migrate", &[INITIAL], &[CHECK])?;
@@ -721,6 +738,24 @@ async fn dropping_a_plan_during_queue_work_discards_the_session() -> Result<()> 
         .fetch_one(&mut observer)
         .await?
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_noop_release_requires_confirmation_of_the_final_unlock() -> Result<()> {
+    reset().await?.close().await?;
+    let plan = Plan::new("migrate", &[INITIAL], &[CHECK])?;
+    assert_eq!(plan.run(connect().await?, deadline()).await?, 1);
+    let unlock = Check {
+        name: "release.unlock",
+        sql: "SELECT pg_advisory_unlock(4097083626)",
+    };
+    let err = Plan::new("migrate", &[INITIAL], &[CHECK, unlock])?
+        .run(connect().await?, deadline())
+        .await
+        .unwrap_err();
+    assert_eq!((err.applied, err.reason), (0, Error::Session));
+    assert_eq!(plan.run(connect().await?, deadline()).await?, 0);
     Ok(())
 }
 

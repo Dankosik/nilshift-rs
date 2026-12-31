@@ -1,5 +1,6 @@
 use std::{
     fmt,
+    future::ready,
     mem::DropGuard,
     panic::AssertUnwindSafe,
     pin::pin,
@@ -68,6 +69,15 @@ pub enum Shutdown {
     CleanupPanicked,
 }
 
+impl Shutdown {
+    fn takes_priority_over_timeout(self) -> bool {
+        match self {
+            Self::DrainFailed | Self::DrainTimeout => true,
+            Self::CleanupFailed | Self::CleanupTimeout | Self::CleanupPanicked => false,
+        }
+    }
+}
+
 pub struct Failure<E> {
     pub cause: Option<Cause<E>>,
     pub shutdown: Option<Shutdown>,
@@ -128,48 +138,37 @@ where
     };
     let mut stop = pin!(stop.map(|at| at.min(Instant::now())));
     let check_startup = |stopped_at: Option<Instant>| {
-        if stopped_at.is_some() {
-            Err(Cause::Cancelled)
+        if let Some(at) = stopped_at {
+            Err((Cause::Cancelled, Some(at)))
         } else if Instant::now() >= limits.startup {
-            Err(Cause::StartupTimeout)
+            Err((Cause::StartupTimeout, None))
         } else {
             Ok(())
         }
     };
-    let mut stopped_at = stop.as_mut().now_or_never();
-    let startup = if let Err(cause) = check_startup(stopped_at) {
-        Err(cause)
+    let startup = if let Err(refusal) = check_startup(stop.as_mut().now_or_never()) {
+        Err(refusal)
     } else {
         tokio::select! {
             biased;
             result = AssertUnwindSafe(async { prepare(&mut scope).await }).catch_unwind() => match result {
-                Err(_) => Err(Cause::StartupPanicked),
-                Ok(Err(error)) => Err(Cause::Startup(error)),
-                Ok(Ok(ready)) => {
-                    stopped_at = stop.as_mut().now_or_never();
-                    check_startup(stopped_at).map(|()| ready)
-                }
+                Err(_) => Err((Cause::StartupPanicked, None)),
+                Ok(Err(error)) => Err((Cause::Startup(error), None)),
+                Ok(Ok(ready)) => check_startup(stop.as_mut().now_or_never()).map(|()| ready),
             },
-            at = &mut stop => {
-                stopped_at = Some(at);
-                Err(Cause::Cancelled)
-            },
-            _ = sleep_until(limits.startup) => Err(Cause::StartupTimeout),
+            at = &mut stop => Err((Cause::Cancelled, Some(at))),
+            _ = sleep_until(limits.startup) => Err((Cause::StartupTimeout, None)),
         }
     };
     let scope = Arc::new(scope);
-    let (cause, drained) = match startup {
-        Err(cause) => {
+    let (cause, drain_deadline) = match startup {
+        Err((cause, stopped_at)) => {
             let at = stopped_at.unwrap_or_else(Instant::now);
-            withdraw.send_replace(Some(at));
-            (
-                Some(cause),
-                at.checked_add(limits.drain).ok_or(Shutdown::DrainTimeout),
-            )
+            (Some(cause), begin_drain(&withdraw, at, limits.drain))
         }
         Ok(ready) => supervise(limits, stop, &scope, withdraw, |work| serve(ready, work)).await,
     };
-    let shutdown = match (drained, Arc::try_unwrap(scope)) {
+    let shutdown = match (drain_deadline, Arc::try_unwrap(scope)) {
         (Ok(deadline), Ok(scope)) => scope.shutdown(deadline, limits.cleanup).await.err(),
         (Ok(_), Err(_)) => Some(Shutdown::DrainFailed),
         (Err(error), _) => Some(error),
@@ -213,6 +212,21 @@ impl Admission {
     }
 }
 
+fn begin_drain(
+    withdraw: &watch::Sender<Option<Instant>>,
+    at: Instant,
+    duration: Duration,
+) -> Result<Instant, Shutdown> {
+    withdraw.send_replace(Some(at));
+    at.checked_add(duration).ok_or(Shutdown::DrainTimeout)
+}
+
+enum Serving<R> {
+    Unpolled,
+    Running,
+    Finished(R),
+}
+
 async fn supervise<E, F>(
     limits: Limits,
     stop: impl Future<Output = Instant>,
@@ -231,34 +245,35 @@ where
     };
     let mut serving =
         pin!(AssertUnwindSafe(async { serve(admission.clone()).await }).catch_unwind());
-    let mut started = false;
+    let mut phase = Serving::Unpolled;
     let mut cause = None;
-    let (at, result) = tokio::select! {
+    let at = tokio::select! {
         biased;
-        at = stop => (at, None),
+        at = stop => at,
         Some(UserFailed) = users.recv() => {
             cause = Some(Cause::UserFailed);
-            (Instant::now(), None)
+            Instant::now()
         }
         result = async {
-            started = true;
+            phase = Serving::Running;
             serving.as_mut().await
-        } => (Instant::now(), Some(result)),
+        } => {
+            phase = Serving::Finished(result);
+            Instant::now()
+        },
     };
     users.close();
-    withdraw.send_replace(Some(at));
-    let Some(deadline) = at.checked_add(limits.drain) else {
-        return (cause, Err(Shutdown::DrainTimeout));
+    let deadline = match begin_drain(&withdraw, at, limits.drain) {
+        Ok(deadline) => deadline,
+        Err(error) => return (cause, Err(error)),
     };
-    if !started {
-        return (Some(Cause::Cancelled), Ok(deadline));
-    }
+    let finish_serving = match phase {
+        Serving::Unpolled => return (Some(Cause::Cancelled), Ok(deadline)),
+        Serving::Running => serving.left_future(),
+        Serving::Finished(result) => ready(result).right_future(),
+    };
     let drained = timeout_at(deadline, async {
-        let result = match result {
-            Some(result) => result,
-            None => serving.await,
-        };
-        match result {
+        match finish_serving.await {
             Err(_) => {
                 cause = Some(Cause::RunningPanicked);
                 return Err(Shutdown::DrainFailed);
@@ -317,11 +332,15 @@ impl Scope {
     async fn shutdown(self, drain_deadline: Instant, cleanup: Duration) -> Result<(), Shutdown> {
         for drain in self.drains {
             match step(drain_deadline, drain).await {
-                Ok(()) => {}
-                Err(Shutdown::DrainTimeout | Shutdown::CleanupTimeout) => {
+                StepOutcome::Completed(Ok(())) => {}
+                StepOutcome::TimedOut
+                | StepOutcome::Completed(Err(Shutdown::DrainTimeout | Shutdown::CleanupTimeout)) => {
                     return Err(Shutdown::DrainTimeout);
                 }
-                Err(_) => return Err(Shutdown::DrainFailed),
+                StepOutcome::Panicked
+                | StepOutcome::Completed(Err(
+                    Shutdown::DrainFailed | Shutdown::CleanupFailed | Shutdown::CleanupPanicked,
+                )) => return Err(Shutdown::DrainFailed),
             }
         }
         let deadline = Instant::now()
@@ -330,25 +349,37 @@ impl Scope {
         let mut result = Ok(());
         for release in self.cleanup.into_iter().rev() {
             match step(deadline, release).await {
-                Ok(()) => {}
-                Err(Shutdown::CleanupFailed) => result = Err(Shutdown::CleanupFailed),
-                Err(error) => return Err(error),
+                StepOutcome::Completed(Ok(())) => {}
+                StepOutcome::Completed(Err(Shutdown::CleanupFailed)) => {
+                    result = Err(Shutdown::CleanupFailed);
+                }
+                StepOutcome::Completed(Err(error)) => return Err(error),
+                StepOutcome::TimedOut => return Err(Shutdown::CleanupTimeout),
+                StepOutcome::Panicked => return Err(Shutdown::CleanupPanicked),
             }
         }
         result
     }
 }
 
-async fn step(deadline: Instant, action: Step) -> Result<(), Shutdown> {
+enum StepOutcome {
+    Completed(Result<(), Shutdown>),
+    TimedOut,
+    Panicked,
+}
+
+async fn step(deadline: Instant, action: Step) -> StepOutcome {
     if Instant::now() >= deadline {
-        return Err(Shutdown::CleanupTimeout);
+        return StepOutcome::TimedOut;
     }
     let run = AssertUnwindSafe(async { action(deadline).await }).catch_unwind();
     match timeout_at(deadline, run).await {
-        Ok(Ok(Err(error @ (Shutdown::DrainTimeout | Shutdown::DrainFailed)))) => Err(error),
-        Ok(_) if Instant::now() >= deadline => Err(Shutdown::CleanupTimeout),
-        Err(_) => Err(Shutdown::CleanupTimeout),
-        Ok(Err(_)) => Err(Shutdown::CleanupPanicked),
-        Ok(Ok(result)) => result,
+        Ok(Ok(Err(error))) if error.takes_priority_over_timeout() => {
+            StepOutcome::Completed(Err(error))
+        }
+        Ok(_) if Instant::now() >= deadline => StepOutcome::TimedOut,
+        Err(_) => StepOutcome::TimedOut,
+        Ok(Err(_)) => StepOutcome::Panicked,
+        Ok(Ok(result)) => StepOutcome::Completed(result),
     }
 }

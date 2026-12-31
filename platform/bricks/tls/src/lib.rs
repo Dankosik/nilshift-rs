@@ -20,12 +20,12 @@ impl fmt::Display for InvalidIdentity {
 impl std::error::Error for InvalidIdentity {}
 
 pub fn server_config(chain_pem: &[u8], key_pem: &[u8]) -> Result<ServerConfig, InvalidIdentity> {
-    let keys = pem_sections(key_pem)?;
+    let keys = pem_sections(key_pem).ok_or(InvalidIdentity)?;
     let [key] = keys.as_slice() else {
         return Err(InvalidIdentity);
     };
     let mut chain = Vec::new();
-    for section in pem_sections(chain_pem)? {
+    for section in pem_sections(chain_pem).ok_or(InvalidIdentity)? {
         let der = CertificateDer::from_pem_slice(section).map_err(|_| InvalidIdentity)?;
         let Ok(([], cert)) = parse_x509_certificate(&der) else {
             return Err(InvalidIdentity);
@@ -47,8 +47,8 @@ pub fn server_config(chain_pem: &[u8], key_pem: &[u8]) -> Result<ServerConfig, I
     Ok(config)
 }
 
-fn pem_sections(input: &[u8]) -> Result<Vec<&[u8]>, InvalidIdentity> {
-    let text = str::from_utf8(input).map_err(|_| InvalidIdentity)?;
+fn pem_sections(input: &[u8]) -> Option<Vec<&[u8]>> {
+    let text = str::from_utf8(input).ok()?;
     let mut sections = Vec::new();
     let mut open = None;
     let mut offset = 0;
@@ -63,7 +63,7 @@ fn pem_sections(input: &[u8]) -> Result<Vec<&[u8]>, InvalidIdentity> {
                 && matches!(label.split_whitespace().next(), Some("BEGIN" | "END")));
         if !boundary {
             if line.contains("-----BEGIN ") || line.contains("-----END ") {
-                return Err(InvalidIdentity);
+                return None;
             }
             continue;
         }
@@ -73,24 +73,23 @@ fn pem_sections(input: &[u8]) -> Result<Vec<&[u8]>, InvalidIdentity> {
                 .and_then(|s| s.strip_suffix("-----"))
                 != Some(tag)
             {
-                return Err(InvalidIdentity);
+                return None;
             }
             sections.push(&input[begin..offset]);
             continue;
         }
         let tag = line
             .strip_prefix("-----BEGIN ")
-            .and_then(|s| s.strip_suffix("-----"))
-            .ok_or(InvalidIdentity)?;
+            .and_then(|s| s.strip_suffix("-----"))?;
         if tag.trim() != tag || tag.is_empty() || tag.contains("-----") {
-            return Err(InvalidIdentity);
+            return None;
         }
         open = Some((start, tag));
     }
     if open.is_some() || sections.is_empty() {
-        return Err(InvalidIdentity);
+        return None;
     }
-    Ok(sections)
+    Some(sections)
 }
 
 fn usable_dns_name(name: &str) -> bool {

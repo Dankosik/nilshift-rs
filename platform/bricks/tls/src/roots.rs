@@ -54,15 +54,13 @@ enum Trust {
     CaOnly,
 }
 
-fn parse(input: &[u8], trust: Trust) -> Result<Roots, InvalidTrust> {
-    let mut certificates = Vec::new();
-    let mut store = RootCertStore::empty();
-    for block in crate::pem_sections(input).map_err(|_| InvalidTrust)? {
+impl Trust {
+    fn parse_anchor(&self, block: &[u8]) -> Result<Option<pem::Pem>, InvalidTrust> {
         let section = pem::parse(block).map_err(|_| InvalidTrust)?;
         if section.tag() != "CERTIFICATE" {
-            match trust {
-                Trust::ExplicitAnchors => continue,
-                Trust::CaOnly => return Err(InvalidTrust),
+            match self {
+                Self::ExplicitAnchors => return Ok(None),
+                Self::CaOnly => return Err(InvalidTrust),
             }
         }
         if section.headers().iter().next().is_some() {
@@ -88,11 +86,22 @@ fn parse(input: &[u8], trust: Trust) -> Result<Roots, InvalidTrust> {
                 return Err(InvalidTrust);
             }
         } else {
-            match trust {
-                Trust::ExplicitAnchors => {}
-                Trust::CaOnly => return Err(InvalidTrust),
+            match self {
+                Self::ExplicitAnchors => {}
+                Self::CaOnly => return Err(InvalidTrust),
             }
         }
+        Ok(Some(section))
+    }
+}
+
+fn parse(input: &[u8], trust: Trust) -> Result<Roots, InvalidTrust> {
+    let mut certificates = Vec::new();
+    let mut store = RootCertStore::empty();
+    for block in crate::pem_sections(input).ok_or(InvalidTrust)? {
+        let Some(section) = trust.parse_anchor(block)? else {
+            continue;
+        };
         store
             .add(CertificateDer::from(section.contents()))
             .map_err(|_| InvalidTrust)?;

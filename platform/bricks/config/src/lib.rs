@@ -1,18 +1,11 @@
 use std::{fmt, fs::OpenOptions, io::Read, os::unix::fs::OpenOptionsExt, path::Path};
 
-use serde::de::DeserializeOwned;
-use toml::{
-    Spanned,
-    de::{DeTable, DeValue},
-};
-
 mod http;
 mod settings;
 
 pub use http::{Config, Otlp, Server, Shutdown, Transport, load, load_with_product};
+pub use settings::load_settings;
 
-const CONFIG_FILE_FIELD: &str = "file";
-const SETTINGS_BYTES: usize = 1 << 20;
 const SECRET_BYTES: usize = 1 << 20;
 
 #[derive(Debug)]
@@ -75,13 +68,6 @@ impl fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
-
-pub fn load_settings<T: DeserializeOwned>(path: &Path) -> Result<T, Error> {
-    let input = read_document(path, SETTINGS_BYTES)?;
-    let table = parse_document(&input)?;
-    let value = Spanned::new(table.span(), DeValue::Table(table.into_inner()));
-    decode_section(settings::Setting(value), "document")
-}
 
 pub struct Secret(String);
 
@@ -153,33 +139,4 @@ pub fn read_regular_file(
         return Err(failure(ErrorClass::ReadFailed));
     }
     Ok(bytes)
-}
-
-fn read_document(path: &Path, limit: usize) -> Result<String, Error> {
-    let bytes = read_regular_file(path, limit, CONFIG_FILE_FIELD)?;
-    String::from_utf8(bytes).map_err(|_| Error {
-        class: ErrorClass::InvalidUtf8,
-        field: CONFIG_FILE_FIELD,
-    })
-}
-
-fn parse_document(input: &str) -> Result<Spanned<DeTable<'_>>, Error> {
-    let table = DeTable::parse(input).map_err(|_| Error::invalid("document"))?;
-    if table.get_ref().is_empty() {
-        return Err(Error::invalid("document"));
-    }
-    Ok(table)
-}
-
-fn decode_section<'de, T: DeserializeOwned>(
-    table: impl serde::Deserializer<'de>,
-    field: &'static str,
-) -> Result<T, Error> {
-    let mut ignored = false;
-    let settings =
-        serde_ignored::deserialize(table, |_| ignored = true).map_err(|_| Error::invalid(field))?;
-    if ignored {
-        return Err(Error::invalid(field));
-    }
-    Ok(settings)
 }

@@ -369,6 +369,32 @@ async fn nested_drain_timeout_at_the_cleanup_deadline_wins_over_release_errors()
 }
 
 #[tokio::test(start_paused = true)]
+async fn failed_drain_at_the_deadline_takes_priority_over_timeout() {
+    let (release, released) = oneshot::channel();
+    let failure = run(
+        limits(),
+        pending(),
+        async move |scope| {
+            scope.on_close(move |_| async move {
+                release.send(()).unwrap();
+                Ok(())
+            });
+            scope.on_drain(|deadline| async move {
+                tokio::time::sleep_until(deadline).await;
+                Err(Shutdown::DrainFailed)
+            });
+            Ok::<_, ()>(())
+        },
+        |_, _| async { Ok(()) },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(failure.cause, None);
+    assert_eq!(failure.shutdown, Some(Shutdown::DrainFailed));
+    assert!(released.await.is_err());
+}
+
+#[tokio::test(start_paused = true)]
 async fn blocked_cleanup_and_late_errors_end_the_shared_budget() {
     for late_error in [false, true] {
         let (close, closed) = oneshot::channel();

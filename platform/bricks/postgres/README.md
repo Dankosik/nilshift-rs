@@ -6,6 +6,10 @@ timeouts. Prepare the password with `config::read_secret` and the
 trust bundle with `tls::load_roots` before connecting. The database must match
 the owner. Keep `PG*` variables out of the environment.
 
+If startup reports `configuration_invalid component=postgres field=environment`,
+remove inherited `PG*` variables. SQLx 0.9.1 still reads `PGOPTIONS` in
+`new_without_pgpass()` and appends the configured options to it.
+
 Pass the pool size to `open_pool(owner, purpose, max_connections, deadline, cancel)`.
 `connect_migrator(owner, deadline, cancel)` opens one direct connection.
 
@@ -72,8 +76,10 @@ connection. Use SQLx transaction handles throughout, since raw SQL transaction
 control bypasses this tracking. The caller retains the outer transaction and
 owns commit, rollback and recovery of an unknown outcome.
 Never race commit with request cancellation. Use
-`release` for a reusable session. It waits for SQLx to complete the return,
-including any pending rollback. A cancelled return can discard the connection.
+`release` for a reusable session. It waits for SQLx to finish handling the
+connection, including any pending rollback. A successful return means this
+finished within the caller's budget. SQLx may have closed the connection.
+A cancelled return can discard the connection.
 Discard an uncertain session explicitly. A release result cannot settle the
 write. Drain users before calling `close` under a separate cleanup deadline.
 

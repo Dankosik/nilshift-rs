@@ -5,8 +5,8 @@ use rcgen::{
     KeyPair, KeyUsagePurpose,
 };
 use rustls::{
-    AlertDescription, CertificateError, ClientConfig, Error, ProtocolVersion, RootCertStore,
-    ServerConfig, SupportedProtocolVersion,
+    AlertDescription, CertificateError, ClientConfig, Error, ProtocolVersion, ServerConfig,
+    SupportedProtocolVersion,
     crypto::aws_lc_rs,
     version::{TLS12, TLS13},
 };
@@ -68,8 +68,7 @@ fn client(
     trusted: &CertifiedIssuer<'_, KeyPair>,
     version: &'static SupportedProtocolVersion,
 ) -> ClientConfig {
-    let mut roots = RootCertStore::empty();
-    roots.add(trusted.der().clone()).unwrap();
+    let roots = tls::ca_roots(trusted.pem().as_bytes()).unwrap();
     let mut client = ClientConfig::builder_with_provider(aws_lc_rs::default_provider().into())
         .with_protocol_versions(&[version])
         .unwrap()

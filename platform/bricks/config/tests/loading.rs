@@ -124,6 +124,30 @@ fn product_owns_a_required_closed_table_and_its_value_constraints() {
 }
 
 #[test]
+fn nested_product_tables_require_named_fields_and_preserve_lists() {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Product {
+        display: Display,
+        sizes: Vec<u16>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Display {
+        prefix: String,
+    }
+
+    let read = load_with_product::<Product>;
+    let input = format!("{LOCAL}\n[product]\nsizes = [1, 5]\ndisplay = {{ prefix = 'private' }}");
+    let product = with_file(&input, read).unwrap().product;
+    assert_eq!(product.display.prefix, "private");
+    assert_eq!(product.sizes, [1, 5]);
+    let positional = input.replace("{ prefix = 'private' }", "['private']");
+    assert_invalid_config(with_file(positional, read), "product");
+}
+
+#[test]
 fn transport_must_match_the_address_and_all_supplied_options() {
     for listen in ["127.0.0.1:0", "[::1]:0"] {
         assert!(standalone(LOCAL.replace("127.0.0.1:8082", listen)).is_ok());

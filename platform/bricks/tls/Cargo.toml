@@ -10,8 +10,12 @@ workspace = true
 [dependencies]
 rustls = { workspace = true, features = ["aws_lc_rs", "std"] }
 x509-parser.workspace = true
+config = { path = "../config" }
+pem = { version = "4", default-features = false }
 
 [dev-dependencies]
 rcgen = { workspace = true, features = ["aws_lc_rs", "pem"] }
 tokio = { workspace = true, features = ["io-util", "net"] }
 tokio-rustls = { workspace = true, features = ["tls12"] }
+tempfile.workspace = true
+serde.workspace = true

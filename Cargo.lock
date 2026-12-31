@@ -272,6 +272,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "serde",
+ "serde_ignored",
  "tempfile",
  "toml",
 ]
@@ -1200,6 +1201,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
+name = "migrate"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "sqlx",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "mime"
 version = "0.3.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1462,6 +1473,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "postgres"
+version = "0.1.0"
+dependencies = [
+ "config",
+ "sqlx",
+ "tls",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "potential_utf"
 version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1547,6 +1569,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "proc"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "tokio",
+]
+
+[[package]]
 name = "proc-macro2"
 version = "1.0.109"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1560,8 +1590,15 @@ name = "process-fixture"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "config",
  "http-api",
+ "migrate",
+ "postgres",
+ "proc",
+ "serde",
+ "tls",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]
@@ -1985,6 +2022,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde_ignored"
+version = "0.1.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "115dffd5f3853e06e746965a20dcbae6ee747ae30b543d91b0e089668bb07798"
+dependencies = [
+ "serde",
+ "serde_core",
+]
+
+[[package]]
 name = "serde_json"
 version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2399,11 +2446,11 @@ dependencies = [
  "reqwest",
  "rustls",
  "serde_json",
+ "tls",
  "tokio",
  "tower",
  "tracing",
  "tracing-subscriber",
- "x509-parser",
 ]
 
 [[package]]
@@ -2497,8 +2544,12 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 name = "tls"
 version = "0.1.0"
 dependencies = [
+ "config",
+ "pem",
  "rcgen",
  "rustls",
+ "serde",
+ "tempfile",
  "tokio",
  "tokio-rustls",
  "x509-parser",
@@ -2562,6 +2613,7 @@ dependencies = [
  "futures-core",
  "futures-sink",
  "futures-util",
+ "libc",
  "pin-project-lite",
  "tokio",
 ]

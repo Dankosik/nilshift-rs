@@ -5,9 +5,11 @@ platform reference. These 95 tasks describe the intended behavior. Code
 and running processes establish which guarantees are available today.
 
 **Next work.** Rust [Foundation](https://github.com/Dankosik/nilshift-rs/pull/1)
-landed in main. Start [W2A–D](roadmap/core.md#first-parallel-assignments)
-in parallel with W1D and W1E. W1G then connects managed lifetimes to the
-existing runner. W3B can proceed independently on route contracts.
+supplies the HTTP runner. [W2A–D](roadmap/core.md#first-parallel-assignments)
+supply the first runtime and storage components for isolated tests. W1D,
+W1E and W3B can proceed independently. W1G connects managed lifetimes to
+the existing runner. W2E, W2G and W2K own supervised writes, the release
+command and storage checks.
 Keep the [Phase 0 findings](../probes/README.md) separate from shipping
 capabilities. Rust product examples remain deferred.
 

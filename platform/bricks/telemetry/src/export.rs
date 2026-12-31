@@ -13,18 +13,12 @@ use opentelemetry_sdk::{
     trace::{BatchConfigBuilder, BatchSpanProcessor, Sampler, SdkTracerProvider, SpanLimits},
 };
 use reqwest::{Client, Url, redirect};
-use rustls::{
-    ClientConfig, RootCertStore,
-    crypto::aws_lc_rs,
-    pki_types::{CertificateDer, ServerName, pem::PemObject},
-    version::TLS13,
-};
+use rustls::{ClientConfig, crypto::aws_lc_rs, pki_types::ServerName, version::TLS13};
 use tokio::{
     runtime::Handle,
     task::spawn_blocking,
     time::{Instant, timeout_at},
 };
-use x509_parser::parse_x509_certificate;
 
 use crate::{TELEMETRY_TARGET, Telemetry, service_resource};
 
@@ -166,33 +160,8 @@ fn collector_origin(endpoint: &str) -> Result<String, ExportError> {
     Ok(url.origin().ascii_serialization())
 }
 
-fn collector_roots(ca: &[u8]) -> Result<RootCertStore, ExportError> {
-    let pem = str::from_utf8(ca).map_err(|_| ExportError::Trust)?;
-    let mut roots = RootCertStore::empty();
-    for section in CertificateDer::pem_slice_iter(ca) {
-        let der = section.map_err(|_| ExportError::Trust)?;
-        let Ok(([], cert)) = parse_x509_certificate(&der) else {
-            return Err(ExportError::Trust);
-        };
-        if !cert.validity().is_valid()
-            || !cert.is_ca()
-            || cert
-                .key_usage()
-                .map_err(|_| ExportError::Trust)?
-                .is_some_and(|usage| !usage.value.key_cert_sign())
-        {
-            return Err(ExportError::Trust);
-        }
-        roots.add(der).map_err(|_| ExportError::Trust)?;
-    }
-    if roots.is_empty() || roots.len() != pem.matches("-----BEGIN ").count() {
-        return Err(ExportError::Trust);
-    }
-    Ok(roots)
-}
-
 fn collector_tls_config(ca: &[u8]) -> Result<ClientConfig, ExportError> {
-    let roots = collector_roots(ca)?;
+    let roots = tls::ca_roots(ca).map_err(|_| ExportError::Trust)?;
     Ok(
         ClientConfig::builder_with_provider(aws_lc_rs::default_provider().into())
             .with_protocol_versions(&[&TLS13])
@@ -303,6 +272,20 @@ fn rejection(response: &Response<Bytes>, rejected_count_field: &str) -> Option<&
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_damaged_rotation_must_not_leave_the_collector_with_partial_trust() {
+        use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
+
+        let mut ca = CertificateParams::default();
+        ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let pem = ca.self_signed(&KeyPair::generate().unwrap()).unwrap().pem();
+        assert!(collector_tls_config(pem.as_bytes()).is_ok());
+        assert!(matches!(
+            collector_tls_config((pem + "-----BEGIN").as_bytes()),
+            Err(ExportError::Trust)
+        ));
+    }
+
     #[tokio::test]
     async fn expired_shutdown_prevents_new_collector_connections_while_runtime_stays_alive() {
         use axum::{Router, body::Body, routing::get};
@@ -341,7 +324,7 @@ mod tests {
         let tls = ClientConfig::builder_with_provider(aws_lc_rs::default_provider().into())
             .with_protocol_versions(&[&TLS13])
             .unwrap()
-            .with_root_certificates(RootCertStore::empty())
+            .with_root_certificates(rustls::RootCertStore::empty())
             .with_no_client_auth();
         let client = CollectorClient {
             service: "test",

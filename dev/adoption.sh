@@ -19,7 +19,7 @@ git ls-files -z Cargo.toml LICENSE rust-toolchain.toml platform examples/standal
         mv examples services
         mv services/standalone services/calculator
         sed -i -e "s|^members = .*|members = [\"platform/bricks/*\", \"platform/assembly/*\", \"services/*\"]|" \
-               -e "/^sqlx = /d" -e "/^riverqueue = /d" Cargo.toml
+               -e "/^riverqueue = /d" Cargo.toml
         cd services/calculator
         sed -i s/standalone/calculator/g Cargo.toml src/main.rs tests/double.rs
         cd ../..
@@ -51,6 +51,11 @@ fi
 grep -F "$1/platform/bricks/config/Cargo.toml" error || { cat error >&2; exit 1; }
 mv original "$manifest"
 
+cargo tree --frozen -p calculator -e normal > dependencies
+if grep -E ' (postgres|migrate|sqlx|riverqueue) v' dependencies; then
+    echo "Unexpected storage dependency in the stateless service" >&2
+    exit 1
+fi
 cargo build --frozen -p calculator --bins
 cargo test --frozen -p calculator --test double | tee results
 grep -Eq '^test result: ok\. [1-9][0-9]* passed' results

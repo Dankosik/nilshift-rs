@@ -1,0 +1,33 @@
+[package]
+name = "migrate"
+version = "0.1.0"
+
+[package.edition]
+workspace = true
+
+[package.publish]
+workspace = true
+
+[lints]
+workspace = true
+
+[features]
+integration = []
+
+[dependencies.futures-util]
+workspace = true
+
+[dependencies.sqlx]
+workspace = true
+features = ["migrate"]
+
+[dependencies.tokio]
+workspace = true
+
+[dev-dependencies.tokio]
+workspace = true
+features = ["io-util", "net", "test-util"]
+
+[dev-dependencies.tokio-util]
+workspace = true
+features = ["codec"]

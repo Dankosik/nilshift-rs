@@ -4,6 +4,10 @@ use rustls::pki_types::{CertificateDer, DnsName, PrivateKeyDer, pem::PemObject};
 use rustls::{ServerConfig, crypto::aws_lc_rs, version::TLS13};
 use x509_parser::{certificate::X509Certificate, extensions::GeneralName, parse_x509_certificate};
 
+mod roots;
+
+pub use roots::{InvalidTrust, Roots, ca_roots, load_roots};
+
 #[derive(Debug)]
 pub struct InvalidIdentity;
 
@@ -16,13 +20,13 @@ impl fmt::Display for InvalidIdentity {
 impl std::error::Error for InvalidIdentity {}
 
 pub fn server_config(chain_pem: &[u8], key_pem: &[u8]) -> Result<ServerConfig, InvalidIdentity> {
-    let certificates = pem_sections(chain_pem)?;
-    if pem_sections(key_pem)? != 1 {
+    let keys = pem_sections(key_pem).ok_or(InvalidIdentity)?;
+    let [key] = keys.as_slice() else {
         return Err(InvalidIdentity);
-    }
+    };
     let mut chain = Vec::new();
-    for section in CertificateDer::pem_slice_iter(chain_pem) {
-        let der = section.map_err(|_| InvalidIdentity)?;
+    for section in pem_sections(chain_pem).ok_or(InvalidIdentity)? {
+        let der = CertificateDer::from_pem_slice(section).map_err(|_| InvalidIdentity)?;
         let Ok(([], cert)) = parse_x509_certificate(&der) else {
             return Err(InvalidIdentity);
         };
@@ -31,11 +35,7 @@ pub fn server_config(chain_pem: &[u8], key_pem: &[u8]) -> Result<ServerConfig, I
         }
         chain.push(der);
     }
-    if chain.len() != certificates {
-        return Err(InvalidIdentity);
-    }
-
-    let key = PrivateKeyDer::from_pem_slice(key_pem).map_err(|_| InvalidIdentity)?;
+    let key = PrivateKeyDer::from_pem_slice(key).map_err(|_| InvalidIdentity)?;
 
     let mut config = ServerConfig::builder_with_provider(aws_lc_rs::default_provider().into())
         .with_protocol_versions(&[&TLS13])
@@ -47,9 +47,49 @@ pub fn server_config(chain_pem: &[u8], key_pem: &[u8]) -> Result<ServerConfig, I
     Ok(config)
 }
 
-fn pem_sections(input: &[u8]) -> Result<usize, InvalidIdentity> {
-    let text = str::from_utf8(input).map_err(|_| InvalidIdentity)?;
-    Ok(text.matches("-----BEGIN ").count())
+fn pem_sections(input: &[u8]) -> Option<Vec<&[u8]>> {
+    let text = str::from_utf8(input).ok()?;
+    let mut sections = Vec::new();
+    let mut open = None;
+    let mut offset = 0;
+    for raw in text.split_inclusive('\n') {
+        let start = offset;
+        offset += raw.len();
+        let line = raw.trim_end();
+        let trimmed = raw.trim_start();
+        let label = trimmed.trim_start_matches('-');
+        let boundary = (trimmed.starts_with("-----") && !label.starts_with(char::is_whitespace))
+            || (trimmed.starts_with('-')
+                && matches!(label.split_whitespace().next(), Some("BEGIN" | "END")));
+        if !boundary {
+            if line.contains("-----BEGIN ") || line.contains("-----END ") {
+                return None;
+            }
+            continue;
+        }
+        if let Some((begin, tag)) = open.take() {
+            if line
+                .strip_prefix("-----END ")
+                .and_then(|s| s.strip_suffix("-----"))
+                != Some(tag)
+            {
+                return None;
+            }
+            sections.push(&input[begin..offset]);
+            continue;
+        }
+        let tag = line
+            .strip_prefix("-----BEGIN ")
+            .and_then(|s| s.strip_suffix("-----"))?;
+        if tag.trim() != tag || tag.is_empty() || tag.contains("-----") {
+            return None;
+        }
+        open = Some((start, tag));
+    }
+    if open.is_some() || sections.is_empty() {
+        return None;
+    }
+    Some(sections)
 }
 
 fn usable_dns_name(name: &str) -> bool {

@@ -14,6 +14,17 @@ leaves and report uncertainty. Schema changes run with separate authority.
 
 ### First parallel assignments
 
+The Rust [one-shot test](../../tests/process/tests/storage.rs) combines
+[process lifetime](../../platform/bricks/proc/README.md),
+[settings](../../platform/bricks/config/README.md),
+[trust roots](../../platform/bricks/tls/README.md#client-trust),
+[PostgreSQL](../../platform/bricks/postgres/README.md) and
+[migrations](../../platform/bricks/migrate/README.md). Run `just test-storage`
+for the real database checks. The current connection profile requires
+isolated loopback. W2I still needs to establish exclusive database trust
+and SCRAM enforcement before password disclosure. Queue upgrades use a
+session-bound callback. Qualification of the queue driver remains in W4.
+
 The arrows show which results unblock further work. W2G and W2H can
 integrate separately. W3B can start alongside the four initial assignments
 if someone is available to own the route contract.

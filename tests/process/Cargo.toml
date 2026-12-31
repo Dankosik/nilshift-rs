@@ -11,3 +11,15 @@ workspace = true
 axum.workspace = true
 http-api = { path = "../../platform/assembly/http-api" }
 tokio.workspace = true
+
+[features]
+integration = []
+
+[dev-dependencies]
+config = { path = "../../platform/bricks/config" }
+migrate = { path = "../../platform/bricks/migrate" }
+postgres = { path = "../../platform/bricks/postgres" }
+proc = { path = "../../platform/bricks/proc" }
+serde = { workspace = true }
+tls = { path = "../../platform/bricks/tls" }
+tokio-util = { workspace = true, features = ["rt"] }
